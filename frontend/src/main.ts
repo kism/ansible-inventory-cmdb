@@ -43,6 +43,33 @@ interface VarsPage {
 
 type Page = { title: string; body: SafeHtml }
 
+// network.json, served by the web app only (src/ansibleinventorycmdb/network.py).
+interface Port {
+  port: number
+  proto: string
+  service: string
+}
+
+interface Device {
+  ip: string | null
+  mac: string | null
+  vendor: string
+  inventory: { inventory: string; host: string; ip: string }[]
+  reservation: { ip: string; hostname: string } | null
+  lease: { ip: string; hostname: string; type: string } | null
+  scan: { ip: string; ports: Port[] } | null
+  dns: string[]
+  exposed: { port: string; proto: string; via: string; descr: string }[]
+  issues: string[]
+}
+
+interface Network {
+  subnet: string
+  scanned_at: string
+  devices: Device[]
+  issues: string[]
+}
+
 const seg = encodeURIComponent
 
 // ponytail: kept for the life of the tab, so a tab left open past a rebuild shows the old data until reloaded.
@@ -71,7 +98,7 @@ function cell(value: unknown): unknown {
   return typeof value === 'object' ? JSON.stringify(value) : value
 }
 
-function join(items: SafeHtml[], separator: string): SafeHtml[] {
+function join(items: SafeHtml[], separator: string | SafeHtml): SafeHtml[] {
   return items.flatMap((item, i) => (i ? [html`${separator}`, item] : [item]))
 }
 
@@ -82,6 +109,11 @@ async function home(): Promise<Page> {
       html`<tr><td><a href="/inventory/${seg(name)}">${name}</a></td><td><a href="${inventory.url}">source</a></td><td>${inventory.base_url}</td></tr>`,
   )
   const generated = index.built_at ? html`<br />Generated: ${index.built_at}` : ''
+  // Only the web app with a network config has it: a 404 on the Worker, so no link there.
+  const network = await get<Network>('network.json').then(
+    () => html`<p><a href="/network">Network</a></p>`,
+    () => '',
+  )
 
   return {
     title: 'Ansible Inventory CMDB',
@@ -94,6 +126,7 @@ async function home(): Promise<Page> {
             </tr>
         ${rows}
         </table>
+        ${network}
         <footer><small><a href="${index.repo_url}">${index.version}</a>${generated}</small></footer>`,
   }
 }
@@ -148,6 +181,58 @@ async function vars(name: string, kind: 'host' | 'group', thing: string): Promis
   }
 }
 
+/** How long ago an ISO timestamp was, roughly: '5 minutes ago'. */
+function ago(iso: string, now: number = Date.now()): string {
+  const minutes = Math.round((now - Date.parse(iso)) / 60000)
+  if (minutes < 60) return `${minutes} minute${minutes === 1 ? '' : 's'} ago`
+  const hours = Math.round(minutes / 60)
+  if (hours < 48) return `${hours} hour${hours === 1 ? '' : 's'} ago`
+  return `${Math.round(hours / 24)} days ago`
+}
+
+function lan(net: Network): Page {
+  const rows = net.devices.map((d) => {
+    const names = d.inventory.length
+      ? join(
+          d.inventory.map((h) => html`<a href="/inventory/${seg(h.inventory)}/host/${seg(h.host)}">${h.host}</a>`),
+          ', ',
+        )
+      : d.reservation?.hostname || d.lease?.hostname || '-'
+    const lease = d.reservation ? 'static' : d.lease ? 'dynamic' : '-'
+    const br = html`<br />`
+    const ports = d.scan
+      ? join(
+          d.scan.ports.map((p) => html`${p.port}/${p.proto} ${p.service}`),
+          br,
+        )
+      : '-'
+    const exposed = join(
+      d.exposed.map((e) => html`<b>${e.port}/${e.proto}</b> ${e.via}${e.descr ? html` (${e.descr})` : ''}`),
+      br,
+    )
+    return html`
+            <tr>
+                <td>${d.ip ?? '-'}</td><td>${names}</td><td>${d.mac ?? '-'}</td><td>${d.vendor || '-'}</td>
+                <td>${lease}</td><td>${d.dns.join(', ') || '-'}</td><td>${ports}</td>
+                <td>${d.exposed.length ? exposed : '-'}</td><td>${d.issues.join('; ')}</td>
+            </tr>`
+  })
+  const issues = net.issues.map((issue) => html`<li>${issue}</li>`)
+
+  return {
+    title: 'Network',
+    body: html`<p>${homeLink} / <b>Network</b> ${net.subnet}</p>
+        <p>Last scanned: ${new Date(net.scanned_at).toLocaleString()} (${ago(net.scanned_at)})</p>
+        ${issues.length ? html`<ul>${issues}</ul>` : ''}
+        <table id="Hosts">
+            <tr>
+                <th>IP Address</th><th>Name</th><th>MAC</th><th>Vendor</th><th>Lease</th><th>DNS</th>
+                <th>Open Ports</th><th>Internet</th><th>Issues</th>
+            </tr>${rows}
+        </table>`,
+  }
+}
+
 async function route(path: string): Promise<Page> {
   // The old static site linked every page as <path>/index.html, so bookmarks of those still land here.
   const parts = path
@@ -157,6 +242,7 @@ async function route(path: string): Promise<Page> {
     .map(decodeURIComponent)
 
   if (parts.length === 0) return home()
+  if (parts.length === 1 && parts[0] === 'network') return lan(await get<Network>('network.json'))
   if (parts[0] === 'inventory' && parts.length === 2) return inventory(parts[1])
   if (parts[0] === 'inventory' && parts.length === 4 && (parts[2] === 'host' || parts[2] === 'group')) {
     return vars(parts[1], parts[2], parts[3])

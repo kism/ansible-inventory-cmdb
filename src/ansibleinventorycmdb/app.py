@@ -16,7 +16,7 @@ from starlette.exceptions import HTTPException  # What StaticFiles raises; FastA
 from .config import Config, get_instance_path, load_config
 from .constants import PROGRAM_NAME_WITH_VERSION, PROGRAM_VERSION
 from .logger import LoggingConfig, setup_logger
-from .routes import refresh_api, router
+from .routes import refresh_api, refresh_network, router
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -50,14 +50,17 @@ class SPAStaticFiles(StaticFiles):
 
 @contextlib.asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
-    """Run the background refresh task for the life of the server."""
-    task = asyncio.create_task(refresh_api(app))
+    """Run the background refresh task, and the network scan if configured, for the life of the server."""
+    tasks = [asyncio.create_task(refresh_api(app))]
+    if app.state.config.network is not None:
+        tasks.append(asyncio.create_task(refresh_network(app)))
     try:
         yield
     finally:
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
+        for task in tasks:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
 
 
 def create_app(config: Config | None = None, instance_path: str | None = None) -> FastAPI:
@@ -77,6 +80,7 @@ def create_app(config: Config | None = None, instance_path: str | None = None) -
     app.state.instance_path = instance_path
     app.state.api = None  # Object key -> JSON body, set by the refresh task once the first build lands
     app.state.built_at = None
+    app.state.network = None  # network.json's body, set by refresh_network once a scan lands
 
     app.include_router(router)
 

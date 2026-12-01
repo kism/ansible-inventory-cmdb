@@ -81,6 +81,7 @@ src layout, installed as a package (hatchling). Imports are `ansibleinventorycmd
 | [`src/ansibleinventorycmdb/routes.py`](src/ansibleinventorycmdb/routes.py)     | `APIRouter`: `/api/{key}` out of memory, `/status`, `/health`, the refresh loop      |
 | [`src/ansibleinventorycmdb/api.py`](src/ansibleinventorycmdb/api.py)           | The API renderer both hosts build through. No FastAPI imports                        |
 | [`src/ansibleinventorycmdb/cmdb.py`](src/ansibleinventorycmdb/cmdb.py)         | `AnsibleCMDB`: fetches inventory URLs, parses hosts/groups/vars, per-build URL cache |
+| [`src/ansibleinventorycmdb/network.py`](src/ansibleinventorycmdb/network.py)   | Web app only: OPNsense API + nmap, reconciled by MAC into `network.json`             |
 | [`src/ansibleinventorycmdb/config.py`](src/ansibleinventorycmdb/config.py)     | pydantic `Config`/`Inventory` models and `load_config()`                             |
 | [`src/ansibleinventorycmdb/logger.py`](src/ansibleinventorycmdb/logger.py)     | `LoggingConfig` and `setup_logger`: one console handler, optionally a file one       |
 | [`src/entry.py`](src/entry.py)                                                 | The Cloudflare Worker's entrypoint. Not part of the package, see below               |
@@ -152,6 +153,24 @@ The fonts are the `@fontsource/fira-code`/`@fontsource/noto-sans-display` devDep
 top of `main.ts`, so Vite bundles the `@font-face` rules and the woff2 files into `dist/assets/` with hashed names.
 Adding a weight is adding an import. There used to be checked-in woff2 copies, a script to refresh them and a CI
 check that they existed; all gone, since a missing file is now a build error.
+
+### The network view (web app only)
+
+Optional `network:` config section (`NetworkConfig`). When set, the lifespan starts `refresh_network`, which waits
+for the first API build, then every `interval_seconds` pulls OPNsense (Kea reservations/leases, Unbound host
+overrides, ARP, MVC filter and `d_nat` rules) and runs `nmap -oX -` over `subnet`, concurrently, and
+`reconcile()`s them against the inventories' `ip_var`/`mac_var`, one row per MAC. The result is
+`app.state.network`, served at `/api/network.json` by its own route ahead of the catch-all.
+
+- **Not part of `build_api`**, so the Worker never has it: `api.py` and `entry.py` don't import `network.py`. The
+  frontend links to `/network` only when `network.json` loads, so the Worker's 404 just hides the link.
+- Needs root (or `cap_net_raw`) so nmap reports MACs, the join key. Without them every device is keyed by IP.
+- "Internet" means exposed by config (enabled WAN forwards and WAN pass rules to a LAN IP), not by an outside scan.
+- **Each scan is cached at `<instance path>/network.json`**, the one exception to "nothing on disk": a scan takes
+  minutes, and the page shows when it was taken. On start it's served straight away, and the next scan waits until
+  it is `interval_seconds` old. Unreadable means ignored, with a warning.
+- A failed scan is logged and the loop carries on, keeping the last good one. Field names are OPNsense's MVC
+  model names; the tests' `OPNSENSE` rows are the shape the reconcile expects.
 
 ### Cloudflare Worker mode
 

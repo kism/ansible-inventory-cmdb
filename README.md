@@ -111,6 +111,28 @@ logging:
 Config is validated with pydantic and unknown keys are rejected, so a typo fails at startup rather than being
 silently ignored.
 
+### Network view (optional, web app only)
+
+Add a `network` section to show what's on the LAN at `/network`: devices, static vs dynamic leases, open ports,
+what's exposed to the internet, and where OPNsense, nmap and the inventory disagree. Without it, there's no
+network page. It needs `nmap` installed, root (so nmap reports MAC addresses), and an OPNsense API key with read
+access to Kea, Unbound, the firewall rules and Diagnostics → ARP.
+
+```yaml
+network:
+  opnsense_url: https://10.0.0.1 # Without /api
+  api_key: ...
+  api_secret: ...
+  subnet: 10.0.0.0/24 # What nmap scans, and what counts as the LAN
+  # Optional, with their defaults:
+  verify_tls: true # false for a self-signed certificate
+  wan_interface: wan
+  interval_seconds: 3600
+  nmap_args: [-T4, --top-ports, "1000", -sV]
+  ip_var: target_host_ip_address # The inventory vars hosts are matched on
+  mac_var: target_host_mac_address
+```
+
 ## Development
 
 ```bash

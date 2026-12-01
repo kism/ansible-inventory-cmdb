@@ -32,6 +32,23 @@ def _default_cmdb() -> dict[str, Inventory]:
     }
 
 
+class NetworkConfig(BaseModel):
+    """The LAN view: OPNsense's API and an nmap scan, reconciled against the inventories. Web app only."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    opnsense_url: str = Field(min_length=1)  # e.g. https://10.0.0.1, without /api
+    api_key: str = Field(min_length=1)
+    api_secret: str = Field(min_length=1)
+    verify_tls: bool = True
+    subnet: str = Field(min_length=1)  # What nmap scans, and what counts as "the LAN" in OPNsense's data
+    wan_interface: str = "wan"  # OPNsense's interface key, as firewall rules name it
+    nmap_args: list[str] = Field(default_factory=lambda: ["-T4", "--top-ports", "1000", "-sV"])
+    interval_seconds: int = Field(default=3600, gt=0)
+    ip_var: str = "target_host_ip_address"  # The inventory vars the hosts are matched on
+    mac_var: str = "target_host_mac_address"
+
+
 class Config(BaseModel):
     """Whole application config, the shape of config.yml."""
 
@@ -39,6 +56,7 @@ class Config(BaseModel):
 
     cmdb: dict[str, Inventory] = Field(default_factory=_default_cmdb)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
+    network: NetworkConfig | None = None
 
 
 def get_instance_path() -> str:

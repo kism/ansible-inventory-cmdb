@@ -6,6 +6,7 @@ import asyncio
 import logging
 from datetime import UTC, datetime
 from http import HTTPStatus
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -13,6 +14,7 @@ from fastapi.responses import JSONResponse
 
 from .api import api_status, build_api
 from .constants import PROGRAM_VERSION
+from .network import build_network, load_cache, save_cache
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
@@ -48,6 +50,31 @@ async def refresh_api(app: FastAPI) -> None:
         raise
 
 
+async def refresh_network(app: FastAPI) -> None:
+    """Scan the LAN every config.network.interval_seconds, into app.state.network.
+
+    Starts from the scan cached in the instance path, if any, and only rescans once it's interval_seconds old, so
+    a restart doesn't cost an nmap run. Waits for the first API build, since the scan is reconciled against the
+    inventories. Unlike refresh_api a failed scan doesn't end the loop: OPNsense being down for a reboot is normal,
+    and the last good scan stays up.
+    """
+    config = app.state.config.network
+    cache = Path(app.state.instance_path) / "network.json"
+    if cached := load_cache(cache):
+        app.state.network, age = cached
+        logger.info("Serving the cached network scan from %s seconds ago", round(age))
+        await asyncio.sleep(max(0, config.interval_seconds - age))
+    while app.state.api is None:  # noqa: ASYNC110 An Event would need refresh_api to set it, for one wait
+        await asyncio.sleep(5)
+    while True:
+        try:
+            app.state.network = await build_network(config, app.state.api)
+            save_cache(cache, app.state.network)
+        except Exception:
+            logger.exception("Network scan failed, keeping the last one")
+        await asyncio.sleep(config.interval_seconds)
+
+
 @router.get("/health")
 def health() -> dict:
     """Health check endpoint."""
@@ -59,6 +86,16 @@ def status(request: Request) -> JSONResponse:
     """When the API was last built, as JSON. 503 once that's too long ago, so an uptime monitor needs no parsing."""
     body = api_status(request.app.state.built_at, STALE_AFTER_SECONDS)
     return JSONResponse(body, status_code=HTTPStatus.OK if body["ok"] else HTTPStatus.SERVICE_UNAVAILABLE)
+
+
+@router.get("/api/network.json")
+def network(request: Request) -> Response:
+    """The LAN view. Not part of build_api, so the Worker doesn't have it: 404 there, and here when unconfigured."""
+    if request.app.state.config.network is None:
+        raise HTTPException(HTTPStatus.NOT_FOUND)
+    if request.app.state.network is None:
+        raise HTTPException(HTTPStatus.SERVICE_UNAVAILABLE, "Network not scanned yet")
+    return Response(request.app.state.network, media_type="application/json")
 
 
 @router.get("/api/{key:path}")
