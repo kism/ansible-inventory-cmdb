@@ -62,7 +62,7 @@ async def fetch_opnsense(config: NetworkConfig) -> dict[str, list[dict]]:
 async def run_nmap(config: NetworkConfig) -> str:
     """Scan the subnet, returning nmap's XML. Needs root (or cap_net_raw) for nmap to report MAC addresses."""
     process = await asyncio.create_subprocess_exec(
-        "nmap",
+        *config.nmap_command,
         "-oX",
         "-",
         *config.nmap_args,
@@ -126,14 +126,20 @@ def inventory_hosts(api: dict[str, bytes], ip_var: str, mac_var: str) -> Iterato
                 "inventory": match[1],
                 "host": host,
                 "ip": str(host_vars[ip_var]) if host_vars.get(ip_var) else None,
-                "mac": _mac(host_vars.get(mac_var)),
+                "mac": host_vars.get(mac_var),  # As written: reconcile() decides whether it's a MAC
             }
 
 
+MAC = re.compile(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}")
+
+
 def _mac(value: object) -> str | None:
-    """A MAC address in one spelling (lower case, colons), or None for none."""
+    """A MAC address in one spelling (lower case, colons), or None for anything else.
+
+    Anything else includes an inventory var left as an unresolved template, `{{ secret_phone_mac }}` from a vault.
+    """
     text = str(value or "").strip().lower().replace("-", ":")
-    return text or None
+    return text if MAC.fullmatch(text) else None
 
 
 def _ip(value: object) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
@@ -204,33 +210,38 @@ def reconcile(  # noqa: C901, PLR0912, PLR0915 One pass over each source, then t
         d["arp_ip"] = row["ip"]
         d["vendor"] = d["vendor"] or row.get("manufacturer", "")
 
+    # Where each IP is, by MAC, from OPNsense's tables. ARP last: a device answering on an IP is where it really is.
+    by_ip: dict[str, str] = {}
+    for key, d in devices.items():
+        for ip in (d["reservation"] and d["reservation"]["ip"], d["lease"] and d["lease"]["ip"], d["arp_ip"]):
+            if ip:
+                by_ip[ip] = key
+
     for host in scan:
         if not on_lan(host["ip"]):
             continue
-        # nmap can't see the MAC of the machine it runs on, so that one is keyed by its IP.
-        d = device(host["mac"] or f"ip:{host['ip']}")
+        # nmap reports MACs only when run as root, and never the scanning machine's own, so a host without one is
+        # matched to OPNsense's idea of who has that IP. Keyed by the IP only when OPNsense has never seen it.
+        key = host["mac"] or by_ip.get(host["ip"]) or f"ip:{host['ip']}"
+        d = device(key)
         d["scan"] = {"ip": host["ip"], "ports": host["ports"]}
         d["vendor"] = d["vendor"] or host["vendor"]
-
-    # Where each IP is, by MAC. Observed beats configured: a device answering on an IP is where that IP really is.
-    by_ip: dict[str, str] = {}
-    for key, d in devices.items():
-        for ip in (
-            d["reservation"] and d["reservation"]["ip"],
-            d["lease"] and d["lease"]["ip"],
-            d["arp_ip"],
-            d["scan"] and d["scan"]["ip"],
-        ):
-            if ip:
-                by_ip[ip] = key
+        by_ip[host["ip"]] = key
 
     for host in inventory:
         if not host["ip"] or not on_lan(host["ip"]):
             continue  # Not a LAN host: a VPS, another VLAN, or something with no address to check
-        key = host["mac"] or by_ip.get(host["ip"]) or f"inventory:{host['inventory']}/{host['host']}"
+        mac = _mac(host["mac"])
+        key = mac or by_ip.get(host["ip"]) or f"inventory:{host['inventory']}/{host['host']}"
         d = device(key)
+        owner = by_ip.get(host["ip"])
+        if owner and owner != key and owner.startswith("ip:"):
+            # Only nmap saw that IP, with no MAC (the firewall itself, say): the inventory's MAC says whose it is.
+            d["scan"] = d["scan"] or devices[owner]["scan"]
+            del devices[owner]
+            by_ip[host["ip"]] = key
         d["inventory"].append({"inventory": host["inventory"], "host": host["host"], "ip": host["ip"]})
-        if not host["mac"]:
+        if not mac:
             d["issues"].append(f"{host['host']} has no MAC in the inventory")
         if by_ip.get(host["ip"], key) != key:
             d["issues"].append(f"inventory IP {host['ip']} belongs to {by_ip[host['ip']]}")

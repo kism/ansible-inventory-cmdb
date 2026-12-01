@@ -17,6 +17,19 @@ import '@fontsource/noto-sans-display/latin-500.css'
 import '@fontsource/noto-sans-display/latin-500-italic.css'
 import '@fontsource/noto-sans-display/latin-600.css'
 import { html, type SafeHtml } from './html.ts'
+import {
+  ago,
+  type Device,
+  deviceTags,
+  type Exposure,
+  exposureOf,
+  FILTERS,
+  isSevere,
+  type Network,
+  type Port,
+  severity,
+  unmatchedExposures,
+} from './network.ts'
 import { sortByHeading, sortTable } from './sort.ts'
 
 const API: string = import.meta.env.VITE_API_BASE ?? '/api'
@@ -42,33 +55,6 @@ interface VarsPage {
 }
 
 type Page = { title: string; body: SafeHtml }
-
-// network.json, served by the web app only (src/ansibleinventorycmdb/network.py).
-interface Port {
-  port: number
-  proto: string
-  service: string
-}
-
-interface Device {
-  ip: string | null
-  mac: string | null
-  vendor: string
-  inventory: { inventory: string; host: string; ip: string }[]
-  reservation: { ip: string; hostname: string } | null
-  lease: { ip: string; hostname: string; type: string } | null
-  scan: { ip: string; ports: Port[] } | null
-  dns: string[]
-  exposed: { port: string; proto: string; via: string; descr: string }[]
-  issues: string[]
-}
-
-interface Network {
-  subnet: string
-  scanned_at: string
-  devices: Device[]
-  issues: string[]
-}
 
 const seg = encodeURIComponent
 
@@ -181,57 +167,97 @@ async function vars(name: string, kind: 'host' | 'group', thing: string): Promis
   }
 }
 
-/** How long ago an ISO timestamp was, roughly: '5 minutes ago'. */
-function ago(iso: string, now: number = Date.now()): string {
-  const minutes = Math.round((now - Date.parse(iso)) / 60000)
-  if (minutes < 60) return `${minutes} minute${minutes === 1 ? '' : 's'} ago`
-  const hours = Math.round(minutes / 60)
-  if (hours < 48) return `${hours} hour${hours === 1 ? '' : 's'} ago`
-  return `${Math.round(hours / 24)} days ago`
+function portChip(port: Port, exposed: Exposure[]): SafeHtml {
+  const exposure = exposureOf(port, exposed)
+  const name = port.service.split(' ')[0]
+  const label = port.proto === 'tcp' ? `${port.port}` : `${port.port}/${port.proto}`
+  const title = exposure ? `${port.service} · internet via ${exposure.via} ${exposure.descr}` : port.service
+  return html`<span class="chip${exposure ? ' bad' : ''}" title="${title}">${label}${name ? html` <i>${name}</i>` : ''}</span>`
+}
+
+function deviceRow(d: Device): SafeHtml {
+  const names = d.inventory.length
+    ? join(
+        d.inventory.map((h) => html`<a href="/inventory/${seg(h.inventory)}/host/${seg(h.host)}">${h.host}</a>`),
+        ', ',
+      )
+    : html`<span class="dim">${d.reservation?.hostname || d.lease?.hostname || 'unknown'}</span>`
+  const dns = d.dns.length ? html`<br /><small class="dim">${d.dns.join(', ')}</small>` : ''
+  const lease = d.reservation
+    ? html`<span class="chip ok">static</span>`
+    : d.lease
+      ? html`<span class="chip warn">dynamic</span>`
+      : html`<span class="dim">-</span>`
+  const ports = [
+    ...(d.scan?.ports ?? []).map((p) => portChip(p, d.exposed)),
+    ...unmatchedExposures(d).map(
+      (e) =>
+        html`<span class="chip bad closed" title="internet via ${e.via} ${e.descr}, not open">${e.port}/${e.proto}</span>`,
+    ),
+  ]
+  const issues = d.issues.map((issue) => html`<span class="chip ${isSevere(issue) ? 'bad' : 'warn'}">${issue}</span>`)
+
+  return html`
+            <tr class="${severity(d)}" data-tags="${deviceTags(d).join(' ')}">
+                <td>${d.ip ?? '-'}</td>
+                <td>${names}${dns}</td>
+                <td>${d.mac ?? '-'}${d.vendor ? html`<br /><small class="dim">${d.vendor}</small>` : ''}</td>
+                <td>${lease}</td>
+                <td>${ports.length ? ports : d.scan ? html`<span class="dim">none open</span>` : html`<span class="dim">not scanned</span>`}</td>
+                <td>${issues}</td>
+            </tr>`
 }
 
 function lan(net: Network): Page {
-  const rows = net.devices.map((d) => {
-    const names = d.inventory.length
-      ? join(
-          d.inventory.map((h) => html`<a href="/inventory/${seg(h.inventory)}/host/${seg(h.host)}">${h.host}</a>`),
-          ', ',
-        )
-      : d.reservation?.hostname || d.lease?.hostname || '-'
-    const lease = d.reservation ? 'static' : d.lease ? 'dynamic' : '-'
-    const br = html`<br />`
-    const ports = d.scan
-      ? join(
-          d.scan.ports.map((p) => html`${p.port}/${p.proto} ${p.service}`),
-          br,
-        )
-      : '-'
-    const exposed = join(
-      d.exposed.map((e) => html`<b>${e.port}/${e.proto}</b> ${e.via}${e.descr ? html` (${e.descr})` : ''}`),
-      br,
-    )
-    return html`
-            <tr>
-                <td>${d.ip ?? '-'}</td><td>${names}</td><td>${d.mac ?? '-'}</td><td>${d.vendor || '-'}</td>
-                <td>${lease}</td><td>${d.dns.join(', ') || '-'}</td><td>${ports}</td>
-                <td>${d.exposed.length ? exposed : '-'}</td><td>${d.issues.join('; ')}</td>
-            </tr>`
+  const tagged = net.devices.map(deviceTags)
+  const filters = FILTERS.map(([tag, label]) => {
+    const count = tagged.filter((tags) => tags.includes(tag)).length
+    return html`<button type="button" data-filter="${tag}" aria-pressed="${tag === 'all'}">${label} <b>${count}</b></button>`
   })
   const issues = net.issues.map((issue) => html`<li>${issue}</li>`)
+  const scanned = new Date(net.scanned_at)
 
   return {
     title: 'Network',
     body: html`<p>${homeLink} / <b>Network</b> ${net.subnet}</p>
-        <p>Last scanned: ${new Date(net.scanned_at).toLocaleString()} (${ago(net.scanned_at)})</p>
-        ${issues.length ? html`<ul>${issues}</ul>` : ''}
-        <table id="Hosts">
-            <tr>
-                <th>IP Address</th><th>Name</th><th>MAC</th><th>Vendor</th><th>Lease</th><th>DNS</th>
-                <th>Open Ports</th><th>Internet</th><th>Issues</th>
-            </tr>${rows}
-        </table>`,
+        <p class="dim">Last scanned <time datetime="${net.scanned_at}" title="${scanned.toLocaleString()}">${ago(net.scanned_at)}</time>, ${scanned.toLocaleString()}</p>
+        ${issues.length ? html`<div class="callout"><b>Not tied to a device</b><ul>${issues}</ul></div>` : ''}
+        <div class="toolbar">
+            <span class="filters">${filters}</span>
+            <input id="search" type="search" placeholder="Filter by name, IP, MAC, port…" aria-label="Filter devices" />
+        </div>
+        <table id="Hosts" class="network">
+            <tr><th>IP Address</th><th>Device</th><th>MAC</th><th>Lease</th><th>Open Ports</th><th>Issues</th></tr>
+            ${net.devices.map(deviceRow)}
+        </table>
+        <p class="dim"><span class="chip bad">22</span> reachable from the internet ·
+        <span class="chip bad closed">8080</span> forwarded, not open</p>`,
   }
 }
+
+/** Show the network table's rows that carry the pressed filter's tag and contain the search text. */
+function applyFilter(): void {
+  const table = document.getElementById('Hosts')
+  if (!(table instanceof HTMLTableElement)) return
+  const pressed = document.querySelector<HTMLElement>('.filters [aria-pressed="true"]')
+  const tag = pressed?.dataset.filter ?? 'all'
+  const text = (document.getElementById('search') as HTMLInputElement | null)?.value.trim().toLowerCase() ?? ''
+  for (const row of [...table.rows].slice(1)) {
+    const tags = row.dataset.tags?.split(' ') ?? []
+    row.hidden = !tags.includes(tag) || !(row.textContent ?? '').toLowerCase().includes(text)
+  }
+}
+
+document.addEventListener('click', (event) => {
+  const button = (event.target as Element).closest<HTMLButtonElement>('.filters button')
+  if (!button) return
+  for (const other of document.querySelectorAll('.filters button')) other.setAttribute('aria-pressed', 'false')
+  button.setAttribute('aria-pressed', 'true')
+  applyFilter()
+})
+document.addEventListener('input', (event) => {
+  if ((event.target as Element).id === 'search') applyFilter()
+})
 
 async function route(path: string): Promise<Page> {
   // The old static site linked every page as <path>/index.html, so bookmarks of those still land here.

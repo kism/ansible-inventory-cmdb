@@ -147,3 +147,26 @@ def test_cache(tmp_path):
 
     path.write_bytes(b"{not json")
     assert load_cache(path) is None
+
+
+def test_reconcile_without_nmap_macs():
+    """TEST: Unprivileged nmap reports no MACs; hosts are matched by OPNsense's IPs, or the inventory's MAC."""
+    scan = [
+        {"ip": "10.0.0.10", "mac": None, "vendor": "", "ports": [{"port": 22, "proto": "tcp", "service": "ssh"}]},
+        {"ip": "10.0.0.1", "mac": None, "vendor": "", "ports": [{"port": 443, "proto": "tcp", "service": "https"}]},
+    ]
+    inventory = [
+        {"inventory": "main", "host": "web", "ip": "10.0.0.10", "mac": "aa:aa:aa:aa:aa:10"},
+        {"inventory": "main", "host": "fw", "ip": "10.0.0.1", "mac": "aa:aa:aa:aa:aa:01"},
+        {"inventory": "main", "host": "phone", "ip": "10.0.0.20", "mac": "{{ secret_phone_mac }}"},
+    ]
+    body = reconcile(OPNSENSE, scan, inventory, CONFIG)
+    devices = {d["ip"]: d for d in body["devices"]}
+
+    assert devices["10.0.0.10"]["mac"] == "aa:aa:aa:aa:aa:10"
+    assert devices["10.0.0.10"]["scan"]["ports"] == scan[0]["ports"]
+    assert devices["10.0.0.1"]["mac"] == "aa:aa:aa:aa:aa:01"
+    assert devices["10.0.0.1"]["scan"] is not None
+    assert not any(d["mac"] is None and d["inventory"] for d in body["devices"])
+    assert not any("belongs to" in issue for d in body["devices"] for issue in d["issues"])
+    assert "phone has no MAC in the inventory" in devices["10.0.0.20"]["issues"]

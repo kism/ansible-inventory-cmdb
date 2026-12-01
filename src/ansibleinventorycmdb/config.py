@@ -43,6 +43,8 @@ class NetworkConfig(BaseModel):
     verify_tls: bool = True
     subnet: str = Field(min_length=1)  # What nmap scans, and what counts as "the LAN" in OPNsense's data
     wan_interface: str = "wan"  # OPNsense's interface key, as firewall rules name it
+    # How nmap is run. MACs, the join key, need root: ["sudo", "-n", "nmap"] if the app doesn't run as root.
+    nmap_command: list[str] = Field(default_factory=lambda: ["nmap"], min_length=1)
     nmap_args: list[str] = Field(default_factory=lambda: ["-T4", "--top-ports", "1000", "-sV"])
     interval_seconds: int = Field(default=3600, gt=0)
     ip_var: str = "target_host_ip_address"  # The inventory vars the hosts are matched on
