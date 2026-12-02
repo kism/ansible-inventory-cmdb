@@ -13,9 +13,12 @@ from ansibleinventorycmdb.network import (
     inventory_hosts,
     load_cache,
     match_net,
+    merge_scans,
     parse_nmap,
     reconcile,
+    resolve_ports,
     save_cache,
+    second_pass_args,
 )
 
 if TYPE_CHECKING:
@@ -182,7 +185,7 @@ def test_reconcile_without_nmap_macs():
     assert devices["10.0.0.1"]["scan"] is not None
     assert not any(d["mac"] is None and d["inventory"] for d in body["devices"])
     assert not any("belongs to" in issue for d in body["devices"] for issue in d["issues"])
-    assert "phone has no MAC in the inventory" in devices["10.0.0.20"]["issues"]
+    assert "phone's MAC is a secret in the inventory, matched on IP" in devices["10.0.0.20"]["issues"]
 
 
 def test_match_net():
@@ -290,3 +293,58 @@ def test_reconcile_firewall_and_wan_case():
     assert fw["static_ip"] is True
     assert [e["port"] for e in fw["exposed"]] == ["22"]
     assert fw["issues"] == []  # No "no reservation", "DNS override on a dynamic address" or "exposed on a dynamic"
+
+
+def test_port_aliases():
+    """TEST: Rules naming ports by alias (nested too) or service name expose the port numbers nmap reports."""
+    aliases = {"svc_game": ["25565", "svc_more"], "svc_more": ["8000:8010"]}
+    assert resolve_ports("svc_game,ssh", aliases) == ["25565", "8000:8010", "22"]
+    assert resolve_ports("", aliases) == []
+
+    opnsense = {
+        **OPNSENSE,
+        "forwards": [],
+        "rules": [
+            {
+                "enabled": "1",
+                "interface": "wan",
+                "action": "pass",
+                "protocol": "TCP",
+                "source_net": "any",
+                "destination_net": "10.0.0.10",
+                "destination_port": "svc_game",
+            }
+        ],
+        "port_aliases": aliases,
+    }
+    web = next(d for d in reconcile(opnsense, [], [], CONFIG)["devices"] if d["ip"] == "10.0.0.10")
+    assert [(e["port"], e["wan_port"]) for e in web["exposed"]] == [("25565", "svc_game"), ("8000:8010", "svc_game")]
+
+
+def test_exposed_scan():
+    """TEST: The second pass covers each exposed port, UDP too, on scanned hosts only, and adds what it finds."""
+    scan = [{"ip": "10.0.0.10", "ports": [{"port": 22, "proto": "tcp", "service": "ssh"}]}]
+    exposure = {"via": "forward", "descr": "", "wan_port": "", "source": "any"}
+    body = {
+        "devices": [
+            {"scan": scan[0], "exposed": [{**exposure, "port": "25565", "proto": "tcp"}]},
+            {"scan": scan[0], "exposed": [{**exposure, "port": "41641", "proto": "any"}]},
+            {"scan": None, "exposed": [{**exposure, "port": "80", "proto": "tcp"}]},  # Not seen: not rescanned
+        ]
+    }
+    assert second_pass_args(body) == (
+        ["-Pn", "-T4", "-sV", "-sS", "-sU", "-p", "T:25565,41641,U:41641"],
+        ["10.0.0.10"],
+    )
+    # Extra ports go to every scanned host, even with nothing exposed
+    unexposed = {"devices": [{"scan": scan[0], "exposed": []}, {"scan": None, "exposed": []}]}
+    assert second_pass_args(unexposed, ["6000-6009/udp"]) == (
+        ["-Pn", "-T4", "-sV", "-sU", "-p", "U:6000-6009"],
+        ["10.0.0.10"],
+    )
+    assert second_pass_args({"devices": []}) == ([], [])
+
+    minecraft = {"port": 25565, "proto": "tcp", "service": "minecraft"}
+    merge_scans(scan, [{"ip": "10.0.0.10", "ports": [minecraft]}, {"ip": "10.0.0.99", "ports": [minecraft]}])
+    assert [p["port"] for p in scan[0]["ports"]] == [22, 25565]
+    assert len(scan) == 1

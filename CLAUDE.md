@@ -171,7 +171,13 @@ overrides, ARP, MVC filter and `d_nat` rules) and runs `nmap -oX -` over `subnet
   each device: its own IP or an alias holding it is _specific_; any, LAN net, a wider CIDR or a negation is _broad_.
   A rule is listed for a host if a side is specific or both are broad. `network.json` carries each matched rule
   once in `rules`, and each device `{rule, side, broad}` indexes into it. A specific WAN pass rule counts as
-  exposure, aliases included. Rules are listed in order, not evaluated.
+  exposure, aliases included. Rules are listed in order, not evaluated. Port fields go through `resolve_ports`:
+  port aliases (`firewall/alias/search_item`, fetched non-fatally) and service names (`ssh`) become the numbers
+  nmap reports; `wan_port` keeps the name as written.
+- **Second nmap pass**: `--top-ports` misses most forwarded ports and never does UDP, so after the first reconcile
+  `second_pass_args` builds one more nmap run: every exposed port on its scanned host, plus `extra_ports` on every
+  scanned host, TCP and UDP. Its open ports are merged into the scan and the reconcile is run again. The
+  `firewalld-ports` skill fills `extra_ports` from the playbooks' firewalld XML.
 - **Seen history**: each scan is reconciled against the previous one (`app.state.network`), carrying each device's
   `last_seen`/`missing_since` forward by MAC, so "reserved, not seen" only fires after `unseen_after_days`. An ARP
   entry OPNsense marks `permanent` is one of its own addresses, so it counts as static without a reservation.

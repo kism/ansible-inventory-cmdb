@@ -16,12 +16,13 @@ import ipaddress
 import json
 import logging
 import re
+import socket
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from xml.etree import ElementTree as ET
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Sequence
     from pathlib import Path
 
     import httpx
@@ -48,6 +49,7 @@ SCAN_FORMAT = 2
 
 
 ALIAS_LOOKUP_CONCURRENCY = 4  # Each lookup runs pfctl once per table on the firewall
+MAX_ALIAS_DEPTH = 8  # Port aliases can nest; OPNsense refuses a loop, this is in case one slips through
 
 
 def _client(config: NetworkConfig) -> httpx.AsyncClient:
@@ -59,7 +61,7 @@ def _client(config: NetworkConfig) -> httpx.AsyncClient:
     return httpx.AsyncClient(base_url=base_url, auth=auth, verify=config.verify_tls, timeout=60)
 
 
-async def fetch_opnsense(config: NetworkConfig) -> dict[str, list[dict]]:
+async def fetch_opnsense(config: NetworkConfig) -> dict[str, Any]:
     """Every OPNsense table the reconcile needs, as the API returns its rows. Raises on any failed call."""
     async with _client(config) as client:
 
@@ -71,6 +73,35 @@ async def fetch_opnsense(config: NetworkConfig) -> dict[str, list[dict]]:
 
         rows = await asyncio.gather(*(get(path) for path in OPNSENSE_ENDPOINTS.values()))
     return dict(zip(OPNSENSE_ENDPOINTS, rows, strict=True))
+
+
+async def fetch_port_aliases(config: NetworkConfig) -> dict[str, list[str]]:
+    """Port alias name -> its entries (ports, ranges, or other aliases), so a rule's `svc_minecraft` is a number."""
+    async with _client(config) as client:
+        response = await client.get("firewall/alias/search_item", params={"rowCount": -1})
+    response.raise_for_status()
+    return {
+        row["name"]: [p for p in re.split(r"[,\n\s]+", str(row.get("content") or "")) if p]
+        for row in response.json()["rows"]
+        if row.get("type") == "port"
+    }
+
+
+def resolve_ports(value: object, port_aliases: dict[str, list[str]], depth: int = 0) -> list[str]:
+    """A rule's port field as port numbers: aliases expanded (nested ones too), service names like `ssh` looked up.
+
+    Ranges, and anything unknown, are kept as written. Empty means any.
+    """
+    ports: list[str] = []
+    for token in (t for t in str(value or "").split(",") if t):
+        if token in port_aliases and depth < MAX_ALIAS_DEPTH:
+            ports += [p for entry in port_aliases[token] for p in resolve_ports(entry, port_aliases, depth + 1)]
+            continue
+        try:
+            ports.append(str(socket.getservbyname(token)))
+        except OSError:
+            ports.append(token)  # A number, a range, or a name nobody knows
+    return ports
 
 
 async def fetch_alias_matches(config: NetworkConfig, ips: set[str]) -> dict[str, list[str]]:
@@ -139,14 +170,17 @@ def match_net(value: object, negate: object, address: str, tables: list[str], la
     return best
 
 
-async def run_nmap(config: NetworkConfig) -> str:
-    """Scan the subnet, returning nmap's XML. Needs root (or cap_net_raw) for nmap to report MAC addresses."""
+async def run_nmap(config: NetworkConfig, args: list[str] | None = None, targets: list[str] | None = None) -> str:
+    """Scan the subnet, returning nmap's XML. Needs root (or cap_net_raw) for nmap to report MAC addresses.
+
+    args and targets replace config.nmap_args and the subnet, for the second pass over the exposed ports.
+    """
     process = await asyncio.create_subprocess_exec(
         *config.nmap_command,
         "-oX",
         "-",
-        *config.nmap_args,
-        config.subnet,
+        *(config.nmap_args if args is None else args),
+        *(targets or [config.subnet]),
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
@@ -232,7 +266,7 @@ def _ip(value: object) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
 
 
 def reconcile(  # noqa: C901, PLR0912, PLR0913, PLR0915, PLR0917 One pass over each source, then the checks, top to bottom
-    opnsense: dict[str, list[dict]],
+    opnsense: dict[str, Any],
     scan: list[dict],
     inventory: list[dict],
     config: NetworkConfig,
@@ -335,7 +369,9 @@ def reconcile(  # noqa: C901, PLR0912, PLR0913, PLR0915, PLR0917 One pass over e
             del devices[owner]
             by_ip[host["ip"]] = key
         d["inventory"].append({"inventory": host["inventory"], "host": host["host"], "ip": host["ip"]})
-        if not mac:
+        if not mac and "{{" in str(host["mac"]):  # A vaulted secret, not a mistake: the IP stands in for it
+            d["issues"].append(f"{host['host']}'s MAC is a secret in the inventory, matched on IP")
+        elif not mac:
             d["issues"].append(f"{host['host']} has no MAC in the inventory")
         if by_ip.get(host["ip"], key) != key:
             d["issues"].append(f"inventory IP {host['ip']} belongs to {by_ip[host['ip']]}")
@@ -362,6 +398,7 @@ def reconcile(  # noqa: C901, PLR0912, PLR0913, PLR0915, PLR0917 One pass over e
         found = (d["scan"] and d["scan"]["ip"]) or d["arp_ip"] or (d["lease"] and d["lease"]["ip"])
         return found or (d["reservation"] and d["reservation"]["ip"]) or next((h["ip"] for h in d["inventory"]), None)
 
+    port_aliases = opnsense.get("port_aliases", {})
     # shortcut: a forward counts as exposed even if a later WAN block rule shadows it; evaluating rule order is pf's job
     on_wan_forwards = 0
     for row in opnsense["forwards"]:
@@ -371,18 +408,21 @@ def reconcile(  # noqa: C901, PLR0912, PLR0913, PLR0915, PLR0917 One pass over e
         if not on_lan(row.get("target")):
             continue
         target, wan_port = str(row["target"]), str(row.get("destination.port") or "any")
-        entry = {
-            "port": str(row.get("local-port") or wan_port),
-            "proto": str(row.get("protocol") or "any").lower(),
-            "via": "forward",
-            "descr": row.get("descr", ""),
-            "wan_port": wan_port,
-            "source": str(row.get("source.network") or "any"),
-        }
-        if target in by_ip:
-            add_exposure(devices[by_ip[target]], entry)
-        else:
-            issues.append(f"forward {entry['port']}/{entry['proto']} → {target}, nothing there")
+        proto = str(row.get("protocol") or "any").lower()
+        # The WAN side keeps its name (svc_minecraft); the host side is the port nmap would find open.
+        for port in resolve_ports(row.get("local-port") or wan_port, port_aliases) or ["any"]:
+            entry = {
+                "port": port,
+                "proto": proto,
+                "via": "forward",
+                "descr": row.get("descr", ""),
+                "wan_port": wan_port,
+                "source": str(row.get("source.network") or "any"),
+            }
+            if target in by_ip:
+                add_exposure(devices[by_ip[target]], entry)
+            else:
+                issues.append(f"forward {entry['port']}/{entry['proto']} → {target}, nothing there")
 
     # Every enabled IPv4 rule, matched against every device, in OPNsense's evaluation order. Each matched rule is
     # written once into `rules`, and a device lists the ones that match it, so "LAN net → any" isn't copied per row.
@@ -434,18 +474,19 @@ def reconcile(  # noqa: C901, PLR0912, PLR0913, PLR0915, PLR0917 One pass over e
             d["rules"].append({"rule": rule_index[order], "side": side, "broad": matched != "specific"})
             inbound = row.get("direction", "in") in ("in", "any", "")
             if on_wan and row.get("action") == "pass" and inbound and dst == "specific":
-                port = str(row.get("destination_port") or "any")
-                add_exposure(
-                    d,
-                    {
-                        "port": port,
-                        "proto": str(row.get("protocol") or "any").lower(),
-                        "via": "WAN rule",
-                        "descr": row.get("description", ""),
-                        "wan_port": port,
-                        "source": str(row.get("source_net") or "any"),
-                    },
-                )
+                wan_port = str(row.get("destination_port") or "any")
+                for port in resolve_ports(row.get("destination_port"), port_aliases) or ["any"]:
+                    add_exposure(
+                        d,
+                        {
+                            "port": port,
+                            "proto": str(row.get("protocol") or "any").lower(),
+                            "via": "WAN rule",
+                            "descr": row.get("description", ""),
+                            "wan_port": wan_port,
+                            "source": str(row.get("source_net") or "any"),
+                        },
+                    )
 
     before = {(p.get("mac") or p.get("ip")): p for p in (previous or {}).get("devices", [])}
     for d in devices.values():
@@ -486,6 +527,47 @@ def reconcile(  # noqa: C901, PLR0912, PLR0913, PLR0915, PLR0917 One pass over e
     return {"subnet": str(lan), "devices": rows, "rules": rules, "issues": issues}
 
 
+def second_pass_args(body: dict, extra_ports: Sequence[str] = ()) -> tuple[list[str], list[str]]:
+    """Nmap args and targets for the second pass, or ([], []) if there's nothing for it to do.
+
+    The main scan's --top-ports misses most of what's forwarded (25565, a torrent port) and never does UDP. So every
+    exposed port is checked on its scanned host, and config.extra_ports ("25565/tcp") on every scanned host.
+    """
+    ports: dict[str, set[str]] = {"tcp": set(), "udp": set()}
+    targets = set()
+    for entry in extra_ports:
+        port, proto = entry.split("/")
+        ports[proto].add(port)
+        targets |= {d["scan"]["ip"] for d in body["devices"] if d["scan"]}
+    for d in body["devices"]:
+        for e in d["exposed"] if d["scan"] else []:
+            port = e["port"].replace(":", "-")
+            if not port.replace("-", "").isdigit():
+                continue  # 'any', or a name nothing resolved
+            targets.add(d["scan"]["ip"])
+            for proto in ("tcp", "udp") if e["proto"] in ("any", "tcp/udp") else (e["proto"],):
+                if proto in ports:
+                    ports[proto].add(port)
+    if not targets:
+        return [], []
+    if not any(ports.values()):
+        return [], []
+    args = ["-Pn", "-T4", "-sV"]  # -Pn: they answered the main scan, no need to ping them again
+    args += ["-sS"] if ports["tcp"] else []
+    args += ["-sU"] if ports["udp"] else []
+    spec = [f"{'T' if proto == 'tcp' else 'U'}:{','.join(sorted(found))}" for proto, found in ports.items() if found]
+    return [*args, "-p", ",".join(spec)], sorted(targets)
+
+
+def merge_scans(scan: list[dict], extra: list[dict]) -> None:
+    """Add the second pass's open ports to the hosts the main scan found. Hosts it didn't find stay unseen."""
+    by_ip = {host["ip"]: host for host in scan}
+    for host in extra:
+        if main := by_ip.get(host["ip"]):
+            known = {(p["port"], p["proto"]) for p in main["ports"]}
+            main["ports"] += [p for p in host["ports"] if (p["port"], p["proto"]) not in known]
+
+
 async def build_network(config: NetworkConfig, api: dict[str, bytes], previous: bytes | None = None) -> bytes:
     """Run one scan and render network.json. OPNsense and nmap run concurrently, nmap takes the minutes.
 
@@ -498,8 +580,18 @@ async def build_network(config: NetworkConfig, api: dict[str, bytes], previous: 
     except Exception as exc:  # noqa: BLE001 An extra, not worth the scan: rules by IP still match without it
         logger.warning("Alias lookup failed, rules naming aliases won't match hosts: %s", exc)
         tables = None
+    try:
+        opnsense["port_aliases"] = await fetch_port_aliases(config)
+    except Exception as exc:  # noqa: BLE001 Same: named ports still resolve, alias names stay as written
+        logger.warning("Port alias lookup failed, rules naming port aliases won't match open ports: %s", exc)
     now = datetime.now(UTC)
-    body = reconcile(opnsense, scan, hosts, config, tables, json.loads(previous) if previous else None, now)
+    last = json.loads(previous) if previous else None
+    body = reconcile(opnsense, scan, hosts, config, tables, last, now)
+    args, targets = second_pass_args(body, config.extra_ports)
+    if targets:  # Again, with whatever the second pass turned up. reconcile() is cheap, nmap is the slow part
+        logger.info("Second pass: %s hosts on %s", len(targets), args[-1])
+        merge_scans(scan, parse_nmap(await run_nmap(config, args, targets)))
+        body = reconcile(opnsense, scan, hosts, config, tables, last, now)
     body["aliases_resolved"] = tables is not None
     body["scanned_at"] = now.isoformat()
     body["format"] = SCAN_FORMAT

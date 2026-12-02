@@ -2,9 +2,10 @@
 
 import logging
 import os
+from typing import Annotated
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from .logger import LoggingConfig
 
@@ -47,6 +48,10 @@ class NetworkConfig(BaseModel):
     # How nmap is run. MACs, the join key, need root: ["sudo", "-n", "nmap"] if the app doesn't run as root.
     nmap_command: list[str] = Field(default_factory=lambda: ["nmap"], min_length=1)
     nmap_args: list[str] = Field(default_factory=lambda: ["-T4", "--top-ports", "1000", "-sV"])
+    # Checked on every scanned host after the main scan, on top of every exposed port: "25565/tcp", "6000-6009/udp".
+    extra_ports: list[Annotated[str, StringConstraints(pattern=r"^\d+(-\d+)?/(tcp|udp)$")]] = Field(
+        default_factory=list
+    )
     interval_seconds: int = Field(default=3600, gt=0)
     unseen_after_days: float = Field(default=3, ge=0)  # How long a reservation goes unanswered before it's flagged
     ip_var: str = "target_host_ip_address"  # The inventory vars the hosts are matched on

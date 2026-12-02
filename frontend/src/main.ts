@@ -243,8 +243,8 @@ function lan(net: Network): Page {
             <tr><th>IP Address</th><th>Device</th><th>MAC</th><th>Lease</th><th>Open Ports</th><th>Rules</th><th>Issues</th></tr>
             ${net.devices.map((d, i) => deviceRow(d, i))}
         </table>
-        <p class="dim"><span class="chip bad">22</span> reachable from the internet ·
-        <span class="chip bad closed">8080</span> forwarded, not open</p>`,
+        <p class="dim"><span class="chip bad">port</span> reachable from the internet ·
+        <span class="chip bad closed">port</span> forwarded, not open</p>`,
   }
 }
 
