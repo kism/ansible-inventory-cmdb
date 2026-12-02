@@ -24,6 +24,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
 
+    import httpx
+
     from .config import NetworkConfig
 
 logger = logging.getLogger(__name__)
@@ -40,14 +42,26 @@ OPNSENSE_ENDPOINTS = {
 
 KEA_LEASE_ACTIVE = 0
 
+# Bump when network.json's shape changes, so load_cache drops a scan cached by an older version rather than handing
+# the frontend fields it no longer expects (1: per-device rules, 2: static_ip, last_seen, missing_since).
+SCAN_FORMAT = 2
 
-async def fetch_opnsense(config: NetworkConfig) -> dict[str, list[dict]]:
-    """Every OPNsense table the reconcile needs, as the API returns its rows. Raises on any failed call."""
+
+ALIAS_LOOKUP_CONCURRENCY = 4  # Each lookup runs pfctl once per table on the firewall
+
+
+def _client(config: NetworkConfig) -> httpx.AsyncClient:
+    """An httpx client for OPNsense's API, authenticated with the API key."""
     import httpx  # noqa: PLC0415 Same as cmdb.httpx_fetcher: keep it off the package's import path
 
     base_url = f"{config.opnsense_url.rstrip('/')}/api/"
     auth = (config.api_key, config.api_secret)
-    async with httpx.AsyncClient(base_url=base_url, auth=auth, verify=config.verify_tls, timeout=30) as client:
+    return httpx.AsyncClient(base_url=base_url, auth=auth, verify=config.verify_tls, timeout=60)
+
+
+async def fetch_opnsense(config: NetworkConfig) -> dict[str, list[dict]]:
+    """Every OPNsense table the reconcile needs, as the API returns its rows. Raises on any failed call."""
+    async with _client(config) as client:
 
         async def get(path: str) -> list[dict]:
             response = await client.get(path)
@@ -57,6 +71,72 @@ async def fetch_opnsense(config: NetworkConfig) -> dict[str, list[dict]]:
 
         rows = await asyncio.gather(*(get(path) for path in OPNSENSE_ENDPOINTS.values()))
     return dict(zip(OPNSENSE_ENDPOINTS, rows, strict=True))
+
+
+async def fetch_alias_matches(config: NetworkConfig, ips: set[str]) -> dict[str, list[str]]:
+    """IP -> the aliases (pf tables) holding it, as pf itself resolves them: nested aliases, hostnames, URL tables.
+
+    One call per IP, so a rule written against an alias can be matched to the hosts in it.
+    """
+    semaphore = asyncio.Semaphore(ALIAS_LOOKUP_CONCURRENCY)
+    async with _client(config) as client:
+
+        async def lookup(ip: str) -> list[str]:
+            async with semaphore:
+                response = await client.post("firewall/alias_util/find_references", json={"ip": ip})
+            response.raise_for_status()
+            return response.json().get("matches") or []
+
+        ordered = sorted(ips)
+        found = await asyncio.gather(*(lookup(ip) for ip in ordered))
+    return dict(zip(ordered, found, strict=True))
+
+
+def candidate_ips(opnsense: dict[str, list[dict]], scan: list[dict], inventory: list[dict], subnet: str) -> set[str]:
+    """Every LAN IP any source mentions: the ones a device row can end up with, so the ones to look up aliases for."""
+    lan = ipaddress.ip_network(subnet, strict=False)
+    found = [
+        *(row.get("ip_address") for row in opnsense["reservations"]),
+        *(row.get("address") for row in opnsense["leases"]),
+        *(row.get("ip") for row in opnsense["arp"]),
+        *(host["ip"] for host in scan),
+        *(host["ip"] for host in inventory),
+    ]
+    return {str(address) for address in map(_ip, found) if address is not None and address in lan}
+
+
+def _interfaces(row: dict) -> list[str]:
+    """A rule's interfaces, lower case. Automatic and legacy rules name them as displayed ('WAN'), MVC ones by key."""
+    return [name.strip().lower() for name in str(row.get("interface", "")).split(",") if name.strip()]
+
+
+def match_net(value: object, negate: object, address: str, tables: list[str], lan_interface: str) -> str | None:
+    """Whether a rule's source or destination field covers address: 'specific', 'broad' or None.
+
+    Specific is about this host in particular: its own IP (or /32), or an alias holding it. Broad covers it along
+    with everything else: any, the LAN net, a wider CIDR, or a negation ('not X' says nothing about this host).
+    Anything unrecognised (another interface's net, '(self)', an alias not holding it) is no match.
+    """
+    host = ipaddress.ip_address(address)
+    best = None
+    for raw in str(value or "any").split(","):
+        name = raw.strip()
+        if name in tables:
+            found = "specific"
+        elif name == "any" or name in (lan_interface, f"__{lan_interface}_network"):
+            found = "broad"
+        else:
+            try:
+                network = ipaddress.ip_network(name, strict=False)
+            except ValueError:
+                continue
+            if host not in network:
+                continue
+            found = "specific" if network.num_addresses == 1 else "broad"
+        best = "specific" if "specific" in (best, found) else found
+    if str(negate) == "1":
+        return None if best else "broad"
+    return best
 
 
 async def run_nmap(config: NetworkConfig) -> str:
@@ -151,11 +231,14 @@ def _ip(value: object) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
         return None
 
 
-def reconcile(  # noqa: C901, PLR0912, PLR0915 One pass over each source, then the checks, top to bottom
+def reconcile(  # noqa: C901, PLR0912, PLR0913, PLR0915, PLR0917 One pass over each source, then the checks, top to bottom
     opnsense: dict[str, list[dict]],
     scan: list[dict],
     inventory: list[dict],
     config: NetworkConfig,
+    tables: dict[str, list[str]] | None = None,
+    previous: dict | None = None,
+    now: datetime | None = None,
 ) -> dict:
     """Merge every source into one row per device, keyed by MAC, and list what disagrees.
 
@@ -163,8 +246,16 @@ def reconcile(  # noqa: C901, PLR0912, PLR0915 One pass over each source, then t
         opnsense: fetch_opnsense()'s tables.
         scan: parse_nmap()'s hosts.
         inventory: inventory_hosts()'s hosts.
-        config: for the subnet and the WAN interface's name.
+        config: for the subnet and the interface names.
+        tables: fetch_alias_matches()'s IP -> aliases, so rules naming an alias match the hosts in it.
+        previous: the last scan's body, for when each device was last seen. One scan missing a laptop that's asleep
+            isn't news; a reservation nothing has answered on for days is.
+        now: this scan's time, for last_seen and missing_since.
     """
+    tables = tables or {}
+    now = now or datetime.now(UTC)
+    stamp = now.isoformat()
+    wan = config.wan_interface.lower()
     lan = ipaddress.ip_network(config.subnet, strict=False)
 
     def on_lan(value: object) -> bool:
@@ -183,9 +274,11 @@ def reconcile(  # noqa: C901, PLR0912, PLR0915 One pass over each source, then t
                 "reservation": None,
                 "lease": None,
                 "arp_ip": None,
+                "static_ip": False,  # One of the firewall's own addresses: static, without being a reservation
                 "scan": None,
                 "dns": [],
                 "exposed": [],
+                "rules": [],
                 "issues": [],
             },
         )
@@ -208,6 +301,7 @@ def reconcile(  # noqa: C901, PLR0912, PLR0915 One pass over each source, then t
             continue
         d = device(mac)
         d["arp_ip"] = row["ip"]
+        d["static_ip"] = d["static_ip"] or bool(row.get("permanent"))  # pf's own interfaces are the permanent entries
         d["vendor"] = d["vendor"] or row.get("manufacturer", "")
 
     # Where each IP is, by MAC, from OPNsense's tables. ARP last: a device answering on an IP is where it really is.
@@ -260,44 +354,110 @@ def reconcile(  # noqa: C901, PLR0912, PLR0915 One pass over each source, then t
         else:
             issues.append(f"DNS override {name} → {ip}, nothing there")
 
-    def expose(ip: str, port: str, proto: str, via: str, descr: str) -> None:
-        if ip not in by_ip:
-            issues.append(f"{via} {port}/{proto} → {ip}, nothing there")
-            return
-        exposed = devices[by_ip[ip]]["exposed"]
-        if not any(e["port"] == port and e["proto"] == proto for e in exposed):  # A forward's associated rule
-            exposed.append({"port": port, "proto": proto, "via": via, "descr": descr})
+    def add_exposure(d: dict, entry: dict) -> None:
+        if not any(e["port"] == entry["port"] and e["proto"] == entry["proto"] for e in d["exposed"]):
+            d["exposed"].append(entry)  # Else it's a forward's associated rule, already there
 
-    # ponytail: a forward counts as exposed even if a later WAN block rule shadows it; evaluating rule order is pf's job
+    def ip_of(d: dict) -> str | None:
+        found = (d["scan"] and d["scan"]["ip"]) or d["arp_ip"] or (d["lease"] and d["lease"]["ip"])
+        return found or (d["reservation"] and d["reservation"]["ip"]) or next((h["ip"] for h in d["inventory"]), None)
+
+    # shortcut: a forward counts as exposed even if a later WAN block rule shadows it; evaluating rule order is pf's job
+    on_wan_forwards = 0
     for row in opnsense["forwards"]:
-        interfaces = str(row.get("interface", "")).split(",")
-        if row.get("disabled") == "1" or row.get("nordr") == "1" or config.wan_interface not in interfaces:
+        if row.get("disabled") == "1" or row.get("nordr") == "1" or wan not in _interfaces(row):
             continue
-        if on_lan(row.get("target")):
-            port = row.get("local-port") or row.get("destination.port") or "any"
-            expose(
-                str(row["target"]),
-                str(port),
-                str(row.get("protocol") or "any").lower(),
-                "forward",
-                row.get("descr", ""),
+        on_wan_forwards += 1
+        if not on_lan(row.get("target")):
+            continue
+        target, wan_port = str(row["target"]), str(row.get("destination.port") or "any")
+        entry = {
+            "port": str(row.get("local-port") or wan_port),
+            "proto": str(row.get("protocol") or "any").lower(),
+            "via": "forward",
+            "descr": row.get("descr", ""),
+            "wan_port": wan_port,
+            "source": str(row.get("source.network") or "any"),
+        }
+        if target in by_ip:
+            add_exposure(devices[by_ip[target]], entry)
+        else:
+            issues.append(f"forward {entry['port']}/{entry['proto']} → {target}, nothing there")
+
+    # Every enabled IPv4 rule, matched against every device, in OPNsense's evaluation order. Each matched rule is
+    # written once into `rules`, and a device lists the ones that match it, so "LAN net → any" isn't copied per row.
+    # shortcut: lists rules in order, doesn't evaluate them to a verdict (quick, first match) the way pf does.
+    logger.info("%s port forwards, %s enabled on %s", len(opnsense["forwards"]), on_wan_forwards, wan)
+
+    rules: list[dict] = []
+    rule_index: dict[int, int] = {}
+    addresses = {key: ip_of(d) for key, d in devices.items()}
+    for order, row in enumerate(opnsense["rules"]):
+        if row.get("enabled", "1") != "1" or row.get("ipprotocol") == "inet6":
+            continue
+        interfaces = [i for i in str(row.get("interface", "")).split(",") if i]
+        on_wan = wan in _interfaces(row) and row.get("interfacenot") != "1"
+        for key, d in devices.items():
+            address = addresses[key]
+            if not address:
+                continue
+            host_tables = tables.get(address, [])
+            src = match_net(row.get("source_net"), row.get("source_not"), address, host_tables, config.lan_interface)
+            dst = match_net(
+                row.get("destination_net"), row.get("destination_not"), address, host_tables, config.lan_interface
             )
+            # About this host if a side names it, or both sides are broad ("LAN net → any"). One broad side and one
+            # naming something else ("any → webservers" for a host not in it) is about that something else.
+            if not ("specific" in (src, dst) or (src and dst)):
+                continue
+            # The specific side if there is one, else the source: "LAN net → any" is about traffic from the host.
+            side = "destination" if dst == "specific" or (dst and not src) else "source"
+            if order not in rule_index:
+                rule_index[order] = len(rules)
+                rules.append(
+                    {
+                        "order": order + 1,
+                        "action": row.get("action", ""),
+                        "quick": row.get("quick", "1") == "1",
+                        "interface": ",".join(interfaces) or "floating",
+                        "direction": row.get("direction") or "in",
+                        "proto": str(row.get("protocol") or "any").lower(),
+                        "source": ("!" if row.get("source_not") == "1" else "") + str(row.get("source_net") or "any"),
+                        "source_port": str(row.get("source_port") or ""),
+                        "destination": ("!" if row.get("destination_not") == "1" else "")
+                        + str(row.get("destination_net") or "any"),
+                        "destination_port": str(row.get("destination_port") or ""),
+                        "descr": row.get("description", ""),
+                    }
+                )
+            matched = dst if side == "destination" else src
+            d["rules"].append({"rule": rule_index[order], "side": side, "broad": matched != "specific"})
+            inbound = row.get("direction", "in") in ("in", "any", "")
+            if on_wan and row.get("action") == "pass" and inbound and dst == "specific":
+                port = str(row.get("destination_port") or "any")
+                add_exposure(
+                    d,
+                    {
+                        "port": port,
+                        "proto": str(row.get("protocol") or "any").lower(),
+                        "via": "WAN rule",
+                        "descr": row.get("description", ""),
+                        "wan_port": port,
+                        "source": str(row.get("source_net") or "any"),
+                    },
+                )
 
-    for row in opnsense["rules"]:
-        interfaces = str(row.get("interface", "")).split(",")
-        if row.get("enabled") != "1" or row.get("action") != "pass" or config.wan_interface not in interfaces:
-            continue
-        if row.get("direction", "in") == "in" and on_lan(row.get("destination_net")):
-            ip = str(_ip(row["destination_net"]))
-            port = row.get("destination_port") or "any"
-            expose(ip, str(port), str(row.get("protocol") or "any").lower(), "WAN rule", row.get("description", ""))
-
+    before = {(p.get("mac") or p.get("ip")): p for p in (previous or {}).get("devices", [])}
     for d in devices.values():
         reservation, lease, scanned = d["reservation"], d["lease"], d["scan"]
+        fixed = reservation or d["static_ip"]
         seen = bool(scanned or d["arp_ip"] or lease)
-        if lease and not reservation:
+        last = before.get(d["mac"] or ip_of(d), {})
+        d["last_seen"] = stamp if seen else last.get("last_seen")
+        d["missing_since"] = None if seen else last.get("missing_since") or stamp
+        if lease and not fixed:
             d["issues"].append("dynamic lease")
-        elif d["inventory"] and not reservation:
+        elif d["inventory"] and not fixed:
             d["issues"].append("in inventory, no reservation")
         if reservation and lease and reservation["ip"] != lease["ip"]:
             d["issues"].append(f"leased {lease['ip']}, reserved {reservation['ip']}")
@@ -306,11 +466,13 @@ def reconcile(  # noqa: C901, PLR0912, PLR0915 One pass over each source, then t
                 d["issues"].append(f"inventory says {host['ip']}, reserved {reservation['ip']}")
         if seen and not d["inventory"]:
             d["issues"].append("not in inventory")
-        if reservation and not seen:
-            d["issues"].append("reserved, not seen")
-        if d["dns"] and not reservation:
+        missing_days = 0 if seen else (now - datetime.fromisoformat(str(d["missing_since"]))).total_seconds() / 86400
+        if reservation and not seen and missing_days >= config.unseen_after_days:
+            since = f"last seen {d['last_seen'][:10]}" if d["last_seen"] else f"not seen in {missing_days:.0f} days"
+            d["issues"].append(f"reserved, {since}")
+        if d["dns"] and not fixed:
             d["issues"].append("DNS override on a dynamic address")
-        if d["exposed"] and not reservation:
+        if d["exposed"] and not fixed:
             d["issues"].append("exposed on a dynamic address")
         if scanned:
             open_ports = {(str(p["port"]), p["proto"]) for p in scanned["ports"]}
@@ -319,21 +481,28 @@ def reconcile(  # noqa: C901, PLR0912, PLR0915 One pass over each source, then t
                 if e["port"].isdigit() and not any((e["port"], proto) in open_ports for proto in protos):
                     d["issues"].append(f"exposed {e['port']}/{e['proto']} isn't open")
 
-    def ip_of(d: dict) -> str | None:
-        found = (d["scan"] and d["scan"]["ip"]) or d["arp_ip"] or (d["lease"] and d["lease"]["ip"])
-        return found or (d["reservation"] and d["reservation"]["ip"]) or next((h["ip"] for h in d["inventory"]), None)
-
     rows = [{"ip": ip_of(d), **d} for d in devices.values()]
     rows.sort(key=lambda d: _ip(d["ip"]) or ipaddress.ip_address("255.255.255.255"))
-    return {"subnet": str(lan), "devices": rows, "issues": issues}
+    return {"subnet": str(lan), "devices": rows, "rules": rules, "issues": issues}
 
 
-async def build_network(config: NetworkConfig, api: dict[str, bytes]) -> bytes:
-    """Run one scan and render network.json. OPNsense and nmap run concurrently, nmap takes the minutes."""
+async def build_network(config: NetworkConfig, api: dict[str, bytes], previous: bytes | None = None) -> bytes:
+    """Run one scan and render network.json. OPNsense and nmap run concurrently, nmap takes the minutes.
+
+    previous is the last scan's body, which carries each device's last_seen forward.
+    """
     opnsense, xml_text = await asyncio.gather(fetch_opnsense(config), run_nmap(config))
-    hosts = list(inventory_hosts(api, config.ip_var, config.mac_var))
-    body = reconcile(opnsense, parse_nmap(xml_text), hosts, config)
-    body["scanned_at"] = datetime.now(UTC).isoformat()
+    scan, hosts = parse_nmap(xml_text), list(inventory_hosts(api, config.ip_var, config.mac_var))
+    try:
+        tables = await fetch_alias_matches(config, candidate_ips(opnsense, scan, hosts, config.subnet))
+    except Exception as exc:  # noqa: BLE001 An extra, not worth the scan: rules by IP still match without it
+        logger.warning("Alias lookup failed, rules naming aliases won't match hosts: %s", exc)
+        tables = None
+    now = datetime.now(UTC)
+    body = reconcile(opnsense, scan, hosts, config, tables, json.loads(previous) if previous else None, now)
+    body["aliases_resolved"] = tables is not None
+    body["scanned_at"] = now.isoformat()
+    body["format"] = SCAN_FORMAT
     logger.info("Network scan: %s devices, %s issues", len(body["devices"]), len(body["issues"]))
     return json.dumps(body).encode()
 
@@ -346,11 +515,15 @@ def load_cache(path: Path) -> tuple[bytes, float] | None:
     """
     try:
         body = path.read_bytes()
-        scanned_at = datetime.fromisoformat(json.loads(body)["scanned_at"])
+        parsed = json.loads(body)
+        scanned_at = datetime.fromisoformat(parsed["scanned_at"])
     except FileNotFoundError:
         return None
     except (OSError, ValueError, KeyError, TypeError):
         logger.warning("Ignoring unreadable network scan cache at %s", path)
+        return None
+    if parsed.get("format") != SCAN_FORMAT:
+        logger.info("Ignoring the network scan cache at %s, it's from an older version", path)
         return None
     return body, (datetime.now(UTC) - scanned_at).total_seconds()
 

@@ -25,8 +25,11 @@ import {
   exposureOf,
   FILTERS,
   isSevere,
+  type MatchedRule,
   type Network,
   type Port,
+  portFor,
+  rulesFor,
   severity,
   unmatchedExposures,
 } from './network.ts'
@@ -175,7 +178,7 @@ function portChip(port: Port, exposed: Exposure[]): SafeHtml {
   return html`<span class="chip${exposure ? ' bad' : ''}" title="${title}">${label}${name ? html` <i>${name}</i>` : ''}</span>`
 }
 
-function deviceRow(d: Device): SafeHtml {
+function deviceRow(d: Device, i: number): SafeHtml {
   const names = d.inventory.length
     ? join(
         d.inventory.map((h) => html`<a href="/inventory/${seg(h.inventory)}/host/${seg(h.host)}">${h.host}</a>`),
@@ -183,11 +186,17 @@ function deviceRow(d: Device): SafeHtml {
       )
     : html`<span class="dim">${d.reservation?.hostname || d.lease?.hostname || 'unknown'}</span>`
   const dns = d.dns.length ? html`<br /><small class="dim">${d.dns.join(', ')}</small>` : ''
+  // Not answering this scan: say since when, so an asleep laptop reads differently from a dead reservation.
+  const away = d.missing_since
+    ? html`<br /><small class="dim">${d.last_seen ? `last seen ${ago(d.last_seen)}` : `not seen since ${new Date(d.missing_since).toLocaleDateString()}`}</small>`
+    : ''
   const lease = d.reservation
     ? html`<span class="chip ok">static</span>`
-    : d.lease
-      ? html`<span class="chip warn">dynamic</span>`
-      : html`<span class="dim">-</span>`
+    : d.static_ip
+      ? html`<span class="chip ok" title="One of the firewall's own addresses">static IP</span>`
+      : d.lease
+        ? html`<span class="chip warn">dynamic</span>`
+        : html`<span class="dim">-</span>`
   const ports = [
     ...(d.scan?.ports ?? []).map((p) => portChip(p, d.exposed)),
     ...unmatchedExposures(d).map(
@@ -196,19 +205,23 @@ function deviceRow(d: Device): SafeHtml {
     ),
   ]
   const issues = d.issues.map((issue) => html`<span class="chip ${isSevere(issue) ? 'bad' : 'warn'}">${issue}</span>`)
+  const specific = d.rules.filter((m) => !m.broad).length
 
   return html`
             <tr class="${severity(d)}" data-tags="${deviceTags(d).join(' ')}">
                 <td>${d.ip ?? '-'}</td>
-                <td>${names}${dns}</td>
+                <td>${names}${dns}${away}</td>
                 <td>${d.mac ?? '-'}${d.vendor ? html`<br /><small class="dim">${d.vendor}</small>` : ''}</td>
                 <td>${lease}</td>
                 <td>${ports.length ? ports : d.scan ? html`<span class="dim">none open</span>` : html`<span class="dim">not scanned</span>`}</td>
+                <td><button type="button" class="rules-button" data-device="${i}"
+                    title="Firewall and NAT rules for this host">${specific} ▸</button></td>
                 <td>${issues}</td>
             </tr>`
 }
 
 function lan(net: Network): Page {
+  shown = net
   const tagged = net.devices.map(deviceTags)
   const filters = FILTERS.map(([tag, label]) => {
     const count = tagged.filter((tags) => tags.includes(tag)).length
@@ -227,13 +240,91 @@ function lan(net: Network): Page {
             <input id="search" type="search" placeholder="Filter by name, IP, MAC, port…" aria-label="Filter devices" />
         </div>
         <table id="Hosts" class="network">
-            <tr><th>IP Address</th><th>Device</th><th>MAC</th><th>Lease</th><th>Open Ports</th><th>Issues</th></tr>
-            ${net.devices.map(deviceRow)}
+            <tr><th>IP Address</th><th>Device</th><th>MAC</th><th>Lease</th><th>Open Ports</th><th>Rules</th><th>Issues</th></tr>
+            ${net.devices.map((d, i) => deviceRow(d, i))}
         </table>
         <p class="dim"><span class="chip bad">22</span> reachable from the internet ·
         <span class="chip bad closed">8080</span> forwarded, not open</p>`,
   }
 }
+
+// The network last rendered, for the rules dialog to read its devices out of.
+let shown: Network | undefined
+
+function actionChip(action: string): SafeHtml {
+  const kind = action === 'pass' ? 'ok' : action === 'block' ? 'bad' : 'warn'
+  return html`<span class="chip ${kind}">${action}</span>`
+}
+
+/** One way in from the internet: who, the WAN port, NAT if it's a forward, and the port on the host. */
+function flow(e: Exposure, d: Device): SafeHtml {
+  const port = portFor(e, d)
+  const hostPort = port
+    ? html`<span class="chip bad" title="${port.service}">:${e.port} open${port.service ? html` <i>${port.service.split(' ')[0]}</i>` : ''}</span>`
+    : html`<span class="chip bad closed">:${e.port} not open</span>`
+  const arrow = html`<span class="arrow" aria-hidden="true">→</span>`
+  return html`<div class="flow">
+        <span class="node">Internet${e.source === 'any' ? '' : html` <i>${e.source}</i>`}</span>${arrow}
+        <span class="node">WAN :${e.wan_port}/${e.proto}</span>${arrow}
+        ${e.via === 'forward' ? html`<span class="node nat">NAT</span>${arrow}` : ''}
+        <span class="node">${d.ip}</span>${hostPort}
+        ${e.descr ? html`<span class="dim">${e.descr}</span>` : ''}
+    </div>`
+}
+
+function rulesTable(rules: MatchedRule[]): SafeHtml {
+  const net = (value: string, port: string, hit: boolean): SafeHtml =>
+    html`<td class="${hit ? 'hit' : ''}">${value}${port ? html`<span class="dim">:${port}</span>` : ''}</td>`
+  return html`<table class="rules">
+        <tr><th>#</th><th>Action</th><th>Interface</th><th>Proto</th><th>Source</th><th>Destination</th><th>Description</th></tr>
+        ${rules.map(
+          (r) => html`<tr>
+            <td class="dim">${r.order}</td>
+            <td>${actionChip(r.action)}${r.quick ? '' : html` <small class="dim" title="Not quick: a later match wins">last</small>`}</td>
+            <td>${r.interface} <span class="dim">${r.direction}</span></td>
+            <td>${r.proto}</td>
+            ${net(r.source, r.source_port, r.side === 'source')}
+            ${net(r.destination, r.destination_port, r.side === 'destination')}
+            <td>${r.descr}</td>
+        </tr>`,
+        )}
+    </table>`
+}
+
+/** The rules dialog's contents for one device. */
+function rulesDialog(d: Device, net: Network): SafeHtml {
+  const name = d.inventory[0]?.host || d.reservation?.hostname || d.lease?.hostname || d.mac || 'unknown'
+  const { specific, broad } = rulesFor(d, net.rules)
+  return html`<form method="dialog"><button class="close" aria-label="Close">×</button></form>
+    <h4>${name} <span class="dim">${d.ip ?? ''}</span></h4>
+    <p><b>From the internet</b></p>
+    ${d.exposed.length ? d.exposed.map((e) => flow(e, d)) : html`<p class="dim">No forward or WAN rule points here.</p>`}
+    <p><b>Rules about this host</b> <span class="dim">in evaluation order; the side naming it is highlighted</span></p>
+    ${specific.length ? rulesTable(specific) : html`<p class="dim">None name it, by address or alias.</p>`}
+    ${broad.length ? html`<details><summary>${broad.length} broad rule${broad.length === 1 ? '' : 's'} (any, LAN net, wider networks)</summary>${rulesTable(broad)}</details>` : ''}
+    ${net.aliases_resolved === false ? html`<p class="callout">Alias lookup failed on this scan, so rules naming an alias aren't matched. See the log.</p>` : ''}
+    <p class="dim"><small>Listed in order, not evaluated: pf's first quick match (or last non-quick one) decides.</small></p>`
+}
+
+function openRules(index: number): void {
+  const d = shown?.devices[index]
+  const dialog = document.getElementById('rules')
+  if (!shown || !d || !(dialog instanceof HTMLDialogElement)) return
+  dialog.innerHTML = rulesDialog(d, shown).toString()
+  dialog.showModal()
+}
+
+document.addEventListener('click', (event) => {
+  const target = event.target as Element
+  const button = target.closest<HTMLButtonElement>('.rules-button')
+  if (button) openRules(Number(button.dataset.device))
+  // A click on the backdrop lands on the dialog itself, as does one on its padding: tell them apart by position.
+  if (target instanceof HTMLDialogElement && event instanceof MouseEvent) {
+    const box = target.getBoundingClientRect()
+    const inside = event.clientX >= box.left && event.clientX <= box.right && event.clientY >= box.top
+    if (!inside || event.clientY > box.bottom) target.close()
+  }
+})
 
 /** Show the network table's rows that carry the pressed filter's tag and contain the search text. */
 function applyFilter(): void {
@@ -381,6 +472,7 @@ function moveFocus(key: string): void {
 const ARROWS = new Set(['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'])
 
 document.addEventListener('keydown', (event) => {
+  if (document.querySelector('dialog[open]')) return // The rules dialog has the keyboard; Esc closes it
   if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return
   const target = event.target as HTMLElement
   if (target.isContentEditable || target.closest('input, textarea, select')) return

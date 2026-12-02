@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest'
-import { ago, type Device, deviceTags, exposureOf, severity, unmatchedExposures } from './network.ts'
+import {
+  ago,
+  type Device,
+  deviceTags,
+  exposureOf,
+  portFor,
+  type Rule,
+  rulesFor,
+  severity,
+  unmatchedExposures,
+} from './network.ts'
 
 const device = (overrides: Partial<Device>): Device => ({
   ip: '10.0.0.10',
@@ -9,9 +19,13 @@ const device = (overrides: Partial<Device>): Device => ({
   reservation: null,
   lease: null,
   arp_ip: null,
+  static_ip: false,
+  last_seen: null,
+  missing_since: null,
   scan: null,
   dns: [],
   exposed: [],
+  rules: [],
   issues: [],
   ...overrides,
 })
@@ -39,8 +53,8 @@ describe('severity', () => {
 describe('exposures', () => {
   const ssh = { port: 22, proto: 'tcp', service: 'ssh' }
   const exposed = [
-    { port: '22', proto: 'any', via: 'forward', descr: '' },
-    { port: '8080', proto: 'tcp', via: 'forward', descr: '' },
+    { port: '22', proto: 'any', via: 'forward', descr: '', wan_port: '2222', source: 'any' },
+    { port: '8080', proto: 'tcp', via: 'forward', descr: '', wan_port: '8080', source: 'any' },
   ]
 
   it("matches an 'any' forward to an open tcp port", () => {
@@ -51,6 +65,8 @@ describe('exposures', () => {
   it('lists the exposures with no open port behind them', () => {
     const d = device({ scan: { ip: '10.0.0.10', ports: [ssh] }, exposed })
     expect(unmatchedExposures(d)).toEqual([exposed[1]])
+    expect(portFor(exposed[0], d)).toBe(ssh)
+    expect(portFor(exposed[1], d)).toBeUndefined()
   })
 })
 
@@ -60,5 +76,38 @@ describe('ago', () => {
     expect(ago('2026-12-01T11:59:00Z', now)).toBe('1 minute ago')
     expect(ago('2026-12-01T09:00:00Z', now)).toBe('3 hours ago')
     expect(ago('2026-11-25T12:00:00Z', now)).toBe('6 days ago')
+  })
+})
+
+describe('rulesFor', () => {
+  const rule = (order: number): Rule => ({
+    order,
+    action: 'pass',
+    quick: true,
+    interface: 'lan',
+    direction: 'in',
+    proto: 'any',
+    source: 'any',
+    source_port: '',
+    destination: 'any',
+    destination_port: '',
+    descr: '',
+  })
+
+  it('splits specific from broad, each in evaluation order', () => {
+    const rules = [rule(9), rule(2), rule(5)]
+    const d = device({
+      rules: [
+        { rule: 0, side: 'destination', broad: false },
+        { rule: 1, side: 'source', broad: true },
+        { rule: 2, side: 'source', broad: false },
+      ],
+    })
+    const { specific, broad } = rulesFor(d, rules)
+    expect(specific.map((r) => [r.order, r.side])).toEqual([
+      [5, 'source'],
+      [9, 'destination'],
+    ])
+    expect(broad.map((r) => r.order)).toEqual([2])
   })
 })

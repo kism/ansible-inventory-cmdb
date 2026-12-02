@@ -166,9 +166,20 @@ overrides, ARP, MVC filter and `d_nat` rules) and runs `nmap -oX -` over `subnet
   frontend links to `/network` only when `network.json` loads, so the Worker's 404 just hides the link.
 - Needs root (or `cap_net_raw`) so nmap reports MACs, the join key. Without them every device is keyed by IP.
 - "Internet" means exposed by config (enabled WAN forwards and WAN pass rules to a LAN IP), not by an outside scan.
+- **Rules per host**: `fetch_alias_matches` asks OPNsense (`alias_util/find_references`, pfctl underneath) which
+  aliases hold each LAN IP, and `match_net` matches every enabled IPv4 filter rule's source/destination against
+  each device: its own IP or an alias holding it is _specific_; any, LAN net, a wider CIDR or a negation is _broad_.
+  A rule is listed for a host if a side is specific or both are broad. `network.json` carries each matched rule
+  once in `rules`, and each device `{rule, side, broad}` indexes into it. A specific WAN pass rule counts as
+  exposure, aliases included. Rules are listed in order, not evaluated.
+- **Seen history**: each scan is reconciled against the previous one (`app.state.network`), carrying each device's
+  `last_seen`/`missing_since` forward by MAC, so "reserved, not seen" only fires after `unseen_after_days`. An ARP
+  entry OPNsense marks `permanent` is one of its own addresses, so it counts as static without a reservation.
+  Interface names are compared lower case: automatic and legacy rules give them as displayed (`WAN`).
 - **Each scan is cached at `<instance path>/network.json`**, the one exception to "nothing on disk": a scan takes
   minutes, and the page shows when it was taken. On start it's served straight away, and the next scan waits until
-  it is `interval_seconds` old. Unreadable means ignored, with a warning.
+  it is `interval_seconds` old. Unreadable, or an older `SCAN_FORMAT`, means ignored. Bump `SCAN_FORMAT` when
+  `network.json`'s shape changes.
 - A failed scan is logged and the loop carries on, keeping the last good one. Field names are OPNsense's MVC
   model names; the tests' `OPNSENSE` rows are the shape the reconcile expects.
 

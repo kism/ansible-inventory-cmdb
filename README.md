@@ -116,7 +116,8 @@ silently ignored.
 Add a `network` section to show what's on the LAN at `/network`: devices, static vs dynamic leases, open ports,
 what's exposed to the internet, and where OPNsense, nmap and the inventory disagree. Without it, there's no
 network page. It needs `nmap` installed, root for nmap (so it reports MAC addresses; run the app as root or set `nmap_command`), and an OPNsense API key with read
-access to Kea, Unbound, the firewall rules and Diagnostics → ARP.
+access to Kea, Unbound, the firewall rules, Destination NAT, Diagnostics → ARP and Diagnostics → PF Table IP
+addresses (to find which aliases hold each host).
 
 ```yaml
 network:
@@ -127,7 +128,9 @@ network:
   # Optional, with their defaults:
   verify_tls: true # false for a self-signed certificate
   wan_interface: wan
+  lan_interface: lan # A rule's "LAN net" matches every host on the subnet
   interval_seconds: 3600
+  unseen_after_days: 3 # How long a reservation goes unanswered before it's flagged
   nmap_command: [nmap] # [sudo, -n, nmap] when not running as root, so nmap can report MACs
   nmap_args: [-T4, --top-ports, "1000", -sV]
   ip_var: target_host_ip_address # The inventory vars hosts are matched on

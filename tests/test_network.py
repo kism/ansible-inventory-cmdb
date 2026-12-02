@@ -3,11 +3,20 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from http import HTTPStatus
 from typing import TYPE_CHECKING
 
 from ansibleinventorycmdb.config import NetworkConfig
-from ansibleinventorycmdb.network import inventory_hosts, load_cache, parse_nmap, reconcile, save_cache
+from ansibleinventorycmdb.network import (
+    SCAN_FORMAT,
+    inventory_hosts,
+    load_cache,
+    match_net,
+    parse_nmap,
+    reconcile,
+    save_cache,
+)
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
@@ -108,7 +117,7 @@ def test_reconcile_issues():
         "exposed on a dynamic address",
     ]
 
-    assert devices["10.0.0.30"]["issues"] == ["reserved, not seen"]
+    assert devices["10.0.0.30"]["issues"] == []  # Unseen, but only since this scan: see test_reconcile_unseen
     assert devices["10.0.0.5"]["issues"] == ["not in inventory"]
     assert issues == ["DNS override ghost.lan → 10.0.0.77, nothing there"]
 
@@ -138,7 +147,11 @@ def test_cache(tmp_path):
     path = tmp_path / "network.json"
     assert load_cache(path) is None
 
-    body = json.dumps({"scanned_at": "2026-01-01T00:00:00+00:00", "devices": []}).encode()
+    old = json.dumps({"scanned_at": "2026-01-01T00:00:00+00:00", "devices": []}).encode()
+    save_cache(path, old)
+    assert load_cache(path) is None  # No format: cached by a version before this one
+
+    body = json.dumps({"scanned_at": "2026-01-01T00:00:00+00:00", "devices": [], "format": SCAN_FORMAT}).encode()
     save_cache(path, body)
     cached = load_cache(path)
     assert cached is not None
@@ -170,3 +183,110 @@ def test_reconcile_without_nmap_macs():
     assert not any(d["mac"] is None and d["inventory"] for d in body["devices"])
     assert not any("belongs to" in issue for d in body["devices"] for issue in d["issues"])
     assert "phone has no MAC in the inventory" in devices["10.0.0.20"]["issues"]
+
+
+def test_match_net():
+    """TEST: A host's own IP or an alias holding it is specific; any, LAN net, wider CIDRs and negations are broad."""
+    tables = ["webservers"]
+
+    def match(value: str, negate: str = "0") -> str | None:
+        return match_net(value, negate, "10.0.0.10", tables, "lan")
+
+    assert match("10.0.0.10") == "specific"
+    assert match("10.0.0.10/32") == "specific"
+    assert match("webservers") == "specific"
+    assert match("other_alias,webservers") == "specific"
+    assert match("any") == "broad"
+    assert match("") == "broad"  # An empty field is any
+    assert match("lan") == "broad"
+    assert match("10.0.0.0/24") == "broad"
+    assert match("10.0.0.20") is None
+    assert match("(self)") is None
+    assert match("opt1") is None
+    assert match("10.0.0.20", negate="1") == "broad"
+    assert match("webservers", negate="1") is None
+
+
+def test_reconcile_rules():
+    """TEST: Rules are matched per device in order, written once, and a WAN pass to an alias counts as exposure."""
+    opnsense = {
+        **OPNSENSE,
+        "forwards": [
+            {"disabled": "0", "interface": "wan", "protocol": "TCP", "target": "10.0.0.10", "local-port": "22",
+             "destination.port": "2222", "source.network": "203.0.113.0/24"},
+        ],
+        "rules": [
+            {"enabled": "1", "action": "pass", "interface": "lan", "source_net": "lan", "destination_net": "any"},
+            {"enabled": "1", "action": "pass", "interface": "wan", "protocol": "TCP", "destination_net": "webservers",
+             "destination_port": "443", "description": "https in"},
+            {"enabled": "0", "action": "pass", "interface": "wan", "destination_net": "10.0.0.10"},
+            {"enabled": "1", "action": "pass", "interface": "lan", "ipprotocol": "inet6", "destination_net": "any"},
+            {"enabled": "1", "action": "block", "interface": "lan", "source_net": "10.0.0.20",
+             "destination_net": "any", "description": "laptop no internet"},
+        ],
+    }  # fmt: skip
+    body = reconcile(opnsense, parse_nmap(NMAP_XML), [], CONFIG, {"10.0.0.10": ["webservers"]})
+    devices = {d["ip"]: d for d in body["devices"]}
+    rules = body["rules"]
+
+    assert [r["order"] for r in rules] == [1, 2, 5]  # Disabled and inet6-only rules skipped, the rest once each
+    assert rules[1]["descr"] == "https in"
+
+    web = devices["10.0.0.10"]
+    assert [(rules[m["rule"]]["order"], m["side"], m["broad"]) for m in web["rules"]] == [
+        (1, "source", True),  # LAN net → any: from this host, along with everything else
+        (2, "destination", False),  # WAN → webservers alias, which holds it
+    ]
+    assert [(e["port"], e["via"], e["wan_port"], e["source"]) for e in web["exposed"]] == [
+        ("22", "forward", "2222", "203.0.113.0/24"),
+        ("443", "WAN rule", "443", "any"),
+    ]
+
+    laptop = devices["10.0.0.20"]
+    assert [(rules[m["rule"]]["order"], m["side"], m["broad"]) for m in laptop["rules"]] == [
+        (1, "source", True),
+        (5, "source", False),
+    ]
+
+
+def test_reconcile_unseen():
+    """TEST: A reservation is flagged once nothing has answered on it for unseen_after_days, across scans."""
+    now = datetime(2026, 12, 10, tzinfo=UTC)
+    devices = {d["mac"]: d for d in reconcile(OPNSENSE, [], [], CONFIG, now=now)["devices"]}
+    gone = devices["aa:aa:aa:aa:aa:30"]
+    assert gone["missing_since"] == now.isoformat()
+    assert gone["last_seen"] is None
+    assert devices["aa:aa:aa:aa:aa:10"]["last_seen"] == now.isoformat()  # In ARP
+
+    gone_since, web_seen = "2026-12-01T00:00:00+00:00", "2026-12-09T00:00:00+00:00"
+    previous = {
+        "devices": [
+            {"mac": "aa:aa:aa:aa:aa:30", "ip": "10.0.0.30", "last_seen": None, "missing_since": gone_since},
+            {"mac": "aa:aa:aa:aa:aa:10", "ip": "10.0.0.10", "last_seen": web_seen, "missing_since": None},
+        ]
+    }
+    opnsense = {**OPNSENSE, "arp": []}  # Now nothing answers on 10.0.0.10 either
+    devices = {d["mac"]: d for d in reconcile(opnsense, [], [], CONFIG, previous=previous, now=now)["devices"]}
+    assert "reserved, not seen in 9 days" in devices["aa:aa:aa:aa:aa:30"]["issues"]
+    web = devices["aa:aa:aa:aa:aa:10"]
+    assert web["last_seen"] == web_seen  # Carried forward
+    assert web["missing_since"] == now.isoformat()
+    assert not any("reserved" in issue for issue in web["issues"])  # Only a day: not yet
+
+
+def test_reconcile_firewall_and_wan_case():
+    """TEST: The firewall's own (permanent ARP) address counts as static; a forward on 'WAN' is on wan."""
+    opnsense = {
+        **OPNSENSE,
+        "arp": [{"mac": "aa:aa:aa:aa:aa:01", "ip": "10.0.0.1", "permanent": True}],
+        "dns": [{"enabled": "1", "hostname": "fw", "domain": "lan", "rr": "A", "server": "10.0.0.1"}],
+        "forwards": [
+            {"disabled": "0", "interface": "WAN", "protocol": "TCP", "target": "10.0.0.1", "local-port": "22"}
+        ],
+    }
+    inventory = [{"inventory": "main", "host": "fw", "ip": "10.0.0.1", "mac": "AA:AA:AA:AA:AA:01"}]
+    fw = next(d for d in reconcile(opnsense, [], inventory, CONFIG)["devices"] if d["ip"] == "10.0.0.1")
+
+    assert fw["static_ip"] is True
+    assert [e["port"] for e in fw["exposed"]] == ["22"]
+    assert fw["issues"] == []  # No "no reservation", "DNS override on a dynamic address" or "exposed on a dynamic"

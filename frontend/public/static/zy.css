@@ -266,6 +266,10 @@ small {
   max-width: 360px;
 }
 
+table.network td:first-child {
+  padding-left: 9px;
+}
+
 /* A row's left edge says how bad its worst issue is. */
 table.network tr.warn td:first-child {
   box-shadow: inset 3px 0 var(--warn);
@@ -280,6 +284,105 @@ table.network td {
   padding: 4px 6px;
 }
 
-table.network td:first-child {
-  padding-left: 9px;
+/* The network page's rules dialog. */
+.rules-button {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--link);
+  background: none;
+  border: 1px solid var(--rule);
+  border-radius: 3px;
+  padding: 0 6px;
+  cursor: pointer;
+}
+
+.rules-button:hover,
+.rules-button:focus-visible {
+  border-color: var(--link);
+  outline: none;
+}
+
+dialog#rules {
+  width: min(1000px, calc(100vw - 32px));
+  max-height: calc(100vh - 64px);
+  overflow: auto;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--surface-raised);
+  border-radius: 4px;
+  padding: 12px 18px 6px;
+}
+
+dialog#rules::backdrop {
+  background: rgb(0 0 0 / 70%);
+}
+
+dialog#rules p {
+  margin: 14px 0 6px;
+}
+
+dialog#rules h4 {
+  margin: 4px 0 8px;
+}
+
+dialog#rules .close {
+  float: right;
+  font-size: 22px;
+  line-height: 1;
+  color: var(--text);
+  background: none;
+  border: none;
+  cursor: pointer;
+}
+
+dialog#rules details {
+  margin: 10px 0;
+  font-size: 15px;
+}
+
+dialog#rules summary {
+  cursor: pointer;
+  color: var(--dim);
+}
+
+.flow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 6px 0;
+  font-family: var(--font-mono);
+  font-size: var(--mono-size);
+}
+
+.flow .node {
+  padding: 2px 8px;
+  border: 1px solid var(--rule);
+  border-radius: 3px;
+  background: var(--surface);
+}
+
+.flow .node i {
+  font-style: normal;
+  color: var(--dim);
+}
+
+.flow .nat {
+  color: var(--link);
+  border-color: var(--link);
+}
+
+.flow .arrow {
+  color: var(--dim);
+}
+
+table.rules td {
+  vertical-align: top;
+  padding: 3px 6px;
+}
+
+/* The side of a rule that names the host. */
+table.rules td.hit {
+  color: var(--heading);
+  box-shadow: inset 0 -2px var(--link);
 }

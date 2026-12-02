@@ -25,6 +25,9 @@ REFRESH_INTERVAL_SECONDS = 21600  # 6 hours
 # Two hours of slack past a refresh, the same as the Worker's daily cron: a refresh loop that has died shows up.
 STALE_AFTER_SECONDS = REFRESH_INTERVAL_SECONDS + 2 * 60 * 60
 
+# After a failed scan: soon enough that fixing the cause (a privilege, a reboot) shows up without a restart.
+NETWORK_RETRY_SECONDS = 300
+
 router = APIRouter()
 
 
@@ -67,12 +70,14 @@ async def refresh_network(app: FastAPI) -> None:
     while app.state.api is None:  # noqa: ASYNC110 An Event would need refresh_api to set it, for one wait
         await asyncio.sleep(5)
     while True:
+        delay = config.interval_seconds
         try:
-            app.state.network = await build_network(config, app.state.api)
+            app.state.network = await build_network(config, app.state.api, app.state.network)
             save_cache(cache, app.state.network)
         except Exception:
-            logger.exception("Network scan failed, keeping the last one")
-        await asyncio.sleep(config.interval_seconds)
+            delay = min(delay, NETWORK_RETRY_SECONDS)
+            logger.exception("Network scan failed, keeping the last one. Retrying in %s seconds", delay)
+        await asyncio.sleep(delay)
 
 
 @router.get("/health")
