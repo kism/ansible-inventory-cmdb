@@ -133,6 +133,10 @@ td {
   cursor: pointer;
 }
 
+nav {
+  margin-bottom: 1em;
+}
+
 footer {
   font-size: smaller;
   margin: 20px 0 16px;
@@ -145,4 +149,406 @@ small {
 ::selection {
   color: var(--heading);
   background: var(--selection);
+}
+
+/* The network page: colour only where it means something. */
+:root {
+  --ok: #3cb371;
+  --warn: #e0a030;
+  --bad: #ff5c5c;
+  --dim: #888;
+}
+
+.dim {
+  color: var(--dim);
+}
+
+.meta {
+  font-size: 0.85em;
+}
+
+.chip {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.4;
+  margin: 1px 4px 1px 0;
+  padding: 0 6px;
+  border: 1px solid var(--rule);
+  border-radius: 3px;
+  background: var(--surface-raised);
+  white-space: nowrap;
+}
+
+.chip i {
+  font-style: normal;
+  color: var(--dim);
+}
+
+.chip.ok {
+  color: var(--ok);
+  border-color: currentcolor;
+  background: none;
+}
+
+.chip.warn {
+  color: var(--warn);
+  border-color: currentcolor;
+  background: none;
+}
+
+.chip.bad {
+  color: var(--bad);
+  border-color: currentcolor;
+  background: rgb(255 92 92 / 12%);
+}
+
+.chip.bad i {
+  color: inherit;
+}
+
+/* A port's IP families: grey when open over both, yellow when only over one */
+.chip .family {
+  color: var(--warn);
+}
+
+.chip .family.both {
+  color: var(--dim);
+}
+
+/* min-content: the <wbr> after its '::' is the only break opportunity, so it always takes two lines there */
+.ipv6 {
+  display: inline-block;
+  width: min-content;
+}
+
+.chip.closed {
+  border-style: dashed;
+  background: none;
+}
+
+.callout {
+  border-left: 3px solid var(--warn);
+  background: var(--surface);
+  padding: 8px 13px;
+  margin: 0 0 16px;
+  font-size: 15px;
+}
+
+.callout ul {
+  margin: 4px 0 0;
+  padding-left: 20px;
+}
+
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin: 0 0 10px;
+}
+
+.filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.filters button,
+#search {
+  font-family: var(--font-mono);
+  font-size: var(--mono-size);
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: 3px;
+  padding: 3px 8px;
+}
+
+.filters button {
+  cursor: pointer;
+}
+
+.filters button b {
+  color: var(--heading);
+}
+
+.filters button[aria-pressed="true"] {
+  background: var(--selection);
+  border-color: var(--selection);
+  color: var(--heading);
+}
+
+.filters button:focus-visible,
+#search:focus {
+  outline: 1px solid var(--focus);
+}
+
+#search {
+  flex: 1 1 220px;
+  max-width: 360px;
+}
+
+table.network td:first-child {
+  padding-left: 9px;
+}
+
+/* A row's left edge says how bad its worst issue is. */
+table.network tr.warn td:first-child {
+  box-shadow: inset 3px 0 var(--warn);
+}
+
+table.network tr.bad td:first-child {
+  box-shadow: inset 3px 0 var(--bad);
+}
+
+table.network td {
+  vertical-align: top;
+  padding: 4px 6px;
+}
+
+/* The network page's rules dialog. */
+.rules-button {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--link);
+  background: none;
+  border: 1px solid var(--rule);
+  border-radius: 3px;
+  padding: 0 6px;
+  cursor: pointer;
+}
+
+.rules-button:hover,
+.rules-button:focus-visible {
+  border-color: var(--link);
+  outline: none;
+}
+
+dialog#rules {
+  width: min(1000px, calc(100vw - 32px));
+  max-height: calc(100vh - 64px);
+  overflow: auto;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--surface-raised);
+  border-radius: 4px;
+  padding: 12px 18px 6px;
+}
+
+dialog#rules::backdrop {
+  background: rgb(0 0 0 / 70%);
+}
+
+dialog#rules p {
+  margin: 14px 0 6px;
+}
+
+dialog#rules h4 {
+  margin: 4px 0 8px;
+}
+
+dialog#rules .close {
+  float: right;
+  font-size: 22px;
+  line-height: 1;
+  color: var(--text);
+  background: none;
+  border: none;
+  cursor: pointer;
+}
+
+dialog#rules details {
+  margin: 10px 0;
+  font-size: 15px;
+}
+
+dialog#rules summary {
+  cursor: pointer;
+  color: var(--dim);
+}
+
+.flow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 6px 0;
+  font-family: var(--font-mono);
+  font-size: var(--mono-size);
+}
+
+.flow .node {
+  padding: 2px 8px;
+  border: 1px solid var(--rule);
+  border-radius: 3px;
+  background: var(--surface);
+}
+
+.flow .node i {
+  font-style: normal;
+  color: var(--dim);
+}
+
+.flow .nat {
+  color: var(--link);
+  border-color: var(--link);
+}
+
+.flow .arrow {
+  color: var(--dim);
+}
+
+table.rules td {
+  vertical-align: top;
+  padding: 3px 6px;
+}
+
+/* Disabled rules and forwards: listed, but plainly not in effect. */
+table.rules tr.disabled td {
+  opacity: 0.45;
+}
+
+/* Rules OPNsense generates (defaults, anti-lockout, a forward's linked rule): a cooler cell than the written ones. */
+table.rules tr.automatic td,
+.automatic-key {
+  background: #1b2433;
+}
+
+.switch {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: var(--mono-size);
+  color: var(--text);
+  background: #1b2433;
+  border: 1px solid var(--rule);
+  border-radius: 3px;
+  padding: 3px 8px;
+  cursor: pointer;
+}
+
+.automatic-key {
+  padding: 0 4px;
+  border-radius: 2px;
+}
+
+/* The side of a rule that names the host. */
+table.rules td.hit {
+  color: var(--heading);
+  box-shadow: inset 0 -2px var(--link);
+}
+
+/* A negated rule field: "not these". */
+.not {
+  color: var(--bad);
+  font-weight: 700;
+}
+
+/* One of several names in a rule field, boxed with its category chips. */
+.chip.value {
+  font-size: inherit;
+  padding: 0 4px;
+}
+
+.category {
+  display: inline-block;
+  min-width: 1.4em;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.4;
+  text-align: center;
+  color: #000;
+  background: var(--category, var(--dim));
+  border-radius: 3px;
+  cursor: default;
+}
+
+.dropdown {
+  position: relative;
+}
+
+.dropdown .toggle {
+  list-style: none;
+  cursor: pointer;
+  font-family: var(--font-mono);
+  font-size: var(--mono-size);
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: 3px;
+  padding: 3px 8px;
+}
+
+.dropdown .toggle::-webkit-details-marker {
+  display: none;
+}
+
+.dropdown .toggle::after {
+  content: " ▾";
+  color: var(--dim);
+}
+
+.dropdown .toggle .picked {
+  color: var(--heading);
+}
+
+.dropdown[open] .toggle,
+.dropdown .toggle:focus-visible {
+  outline: 1px solid var(--focus);
+}
+
+.dropdown .menu {
+  position: absolute;
+  z-index: 10;
+  top: calc(100% + 2px);
+  left: 0;
+  max-height: 60vh;
+  overflow-y: auto;
+  min-width: 100%;
+  padding: 4px 0;
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: 3px;
+  font-family: var(--font-mono);
+  font-size: var(--mono-size);
+  white-space: nowrap;
+}
+
+.dropdown label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 10px;
+  cursor: pointer;
+}
+
+.dropdown label:hover {
+  background: var(--selection);
+}
+
+.dropdown label b {
+  margin-left: auto;
+  padding-left: 12px;
+  color: var(--dim);
+}
+
+.swatch {
+  display: inline-block;
+  width: 0.7em;
+  height: 0.7em;
+  margin-right: 0.4em;
+  border-radius: 2px;
+}
+
+abbr[title] {
+  text-decoration: underline dotted var(--dim);
+  cursor: help;
+}
+
+/* The Issues toggle's count. After .dropdown label b, which it would otherwise lose to. */
+.switch.flagged b {
+  color: var(--warn);
 }

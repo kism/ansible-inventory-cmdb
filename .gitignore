@@ -23,3 +23,6 @@ instance/
 # Written by `pnpm build` and `pnpm coverage`
 frontend/dist/
 frontend/coverage/
+
+# Scripts specific to one deployment
+scripts/private_*.sh

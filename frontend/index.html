@@ -17,6 +17,8 @@
         <h2>Ansible Inventory CMDB</h2>
         <div id="app"></div>
     </main>
+    <!-- The network page's rules dialog. Outside #app so re-rendering, sorting and filtering leave it alone. -->
+    <dialog id="rules" aria-label="Firewall and NAT rules"></dialog>
     <script type="module" src="/src/main.ts"></script>
 </body>
 

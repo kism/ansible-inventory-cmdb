@@ -14,17 +14,22 @@ export function compareCells(a: string, b: string): number {
   return x < y ? -1 : x > y ? 1 : 0
 }
 
-/** Sort a table's rows below the heading row by column n: ascending, or descending if they already were. */
-export function sortTable(table: HTMLTableElement, n: number): void {
+/** Sort a table's rows below the heading row by column n: ascending, or descending if they already were.
+ * ascending forces ascending: the sort on render, where rows that arrive in order must stay that way. */
+export function sortTable(table: HTMLTableElement, n: number, ascending = false): void {
   const rows = [...table.rows].slice(1)
-  const text = (row: HTMLTableRowElement): string => row.cells[n]?.textContent ?? ''
+  // data-sort when a cell shows more than its key: the IP cell has the IPv6 address under the IPv4 one
+  const text = (row: HTMLTableRowElement): string => {
+    const cell = row.cells[n]
+    return cell?.dataset.sort ?? cell?.textContent ?? ''
+  }
   const sorted = [...rows].sort((a, b) => compareCells(text(a), text(b)))
-  if (sorted.every((row, i) => row === rows[i])) sorted.reverse()
+  if (!ascending && sorted.every((row, i) => row === rows[i])) sorted.reverse()
   rows[0]?.parentNode?.append(...sorted)
 }
 
-/** sortTable() by the column with this heading, if there is one. */
+/** sortTable() by the column with this heading, ascending, if there is one. */
 export function sortByHeading(table: HTMLTableElement, heading: string): void {
   const n = [...(table.rows[0]?.cells ?? [])].findIndex((cell) => cell.textContent?.trim() === heading)
-  if (n !== -1) sortTable(table, n)
+  if (n !== -1) sortTable(table, n, true)
 }

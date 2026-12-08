@@ -1,0 +1,16 @@
+.git
+.claude
+.vscode
+.dev.vars
+.wrangler
+.venv
+.venv-workers
+python_modules
+pylock.toml
+node_modules
+instance
+frontend/dist
+frontend/coverage
+.coverage
+coverage.xml
+.pytest_cache

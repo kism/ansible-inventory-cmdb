@@ -63,6 +63,17 @@ Set `AIC_COMMIT_SHA` to have the page footer name the commit the deployment was 
 to read one out of once the package is installed. `pnpm run deploy` does the equivalent for the Cloudflare Worker,
 passing `--var COMMIT_SHA:$(git rev-parse --short HEAD)`.
 
+### Run in Docker
+
+```bash
+scripts/docker-build.sh
+docker run -d -p 5100:5100 -v ./instance:/app/instance ansibleinventorycmdb
+```
+
+The config is `instance/config.yml` in the mounted volume, written with defaults on first start. For the network
+view, run with `--network host` so nmap sees the LAN's MACs, and set `nmap_command: [nmap]`: the container runs as
+root and has no `sudo`.
+
 ### Endpoints
 
 | Path                                             | What                                                                                   |
@@ -106,10 +117,39 @@ cmdb:
 logging:
   level: INFO
   path: "" # Empty means log to console only
+  access_log_level: DEBUG # uvicorn's per-request lines, hidden unless level is this or lower
 ```
 
 Config is validated with pydantic and unknown keys are rejected, so a typo fails at startup rather than being
 silently ignored.
+
+### Network view (optional, web app only)
+
+Add a `network` section to show what's on the LAN at `/network`: devices, static vs dynamic leases, open ports,
+what's exposed to the internet, and where OPNsense, nmap and the inventory disagree. Without it, there's no
+network page. It needs `nmap` installed, root for nmap (so it reports MAC addresses; run the app as root or set `nmap_command`), and an OPNsense API key with read
+access to Kea, Unbound, the firewall rules, Destination NAT, Diagnostics → ARP, Diagnostics → PF Table IP
+addresses (to find which aliases hold each host) and Firewall → Alias (to turn port aliases into port numbers).
+
+```yaml
+network:
+  opnsense_url: https://10.0.0.1 # Without /api
+  api_key: ...
+  api_secret: ...
+  subnet: 10.0.0.0/24 # What nmap scans, and what counts as the LAN
+  # Optional, with their defaults:
+  verify_tls: true # false for a self-signed certificate
+  wan_interface: wan
+  lan_interface: lan # A rule's "LAN net" matches every host on the subnet
+  interval_seconds: 3600
+  extra_ports: [] # e.g. [25565/tcp, 6000-6009/udp]: checked on every host after the main scan, with the exposed ports
+  ipv6_interface: "" # e.g. eth0: also scan each host over IPv6 (link-local) on its IPv4 open ports and extra_ports
+  unseen_after_days: 3 # How long a reservation goes unanswered before it's flagged
+  nmap_command: [nmap] # [sudo, -n, nmap] when not running as root, so nmap can report MACs
+  nmap_args: [-T4, --top-ports, "1000", -sV]
+  ip_var: target_host_ip_address # The inventory vars hosts are matched on
+  mac_var: target_host_mac_address
+```
 
 ## Development
 
@@ -129,12 +169,15 @@ pnpm check_worker            # boots the Worker under Pyodide, see README_Wrangl
 
 The `.github` folder has one workflow per check, so a failing badge tells you what broke:
 
-| Workflow          | Runs                                                  |
-| ----------------- | ----------------------------------------------------- |
-| `lint.yml`        | Ruff and Biome                                        |
-| `check_types.yml` | ty                                                    |
-| `test.yml`        | vitest and pytest with coverage, uploaded to Codecov  |
-| `build.yml`       | `pnpm check_worker`, and the frontend's tsc and build |
+| Workflow          | Runs                                                                    |
+| ----------------- | ----------------------------------------------------------------------- |
+| `lint.yml`        | Ruff and Biome                                                          |
+| `check_types.yml` | ty                                                                      |
+| `test.yml`        | vitest and pytest with coverage, uploaded to Codecov                    |
+| `build.yml`       | `pnpm check_worker`, the frontend's tsc and build, and the Docker image |
+
+The image goes to `ghcr.io/kism/ansible-inventory-cmdb`: `:latest` from `main`, and `:1.4.0` and `:1.4` from a
+`v1.4.0` tag. Pull requests and other branches build it without pushing.
 
 Dependabot PRs are merged automatically once checks pass (`dependabot_automerge.yml`).
 

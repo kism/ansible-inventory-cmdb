@@ -27,3 +27,12 @@ updates:
       uv:
         patterns:
           - "*"
+
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "quarterly"
+    groups:
+      docker:
+        patterns:
+          - "*"

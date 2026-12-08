@@ -45,6 +45,7 @@ the Worker can't run belongs in the `server` extra. See _Dependency layout_ belo
 | Everything CI runs      | `pnpm check`                                                               |
 | Build the frontend      | `pnpm build` (API at `/api`; wrangler's `build.command` does the cf one)   |
 | Dev server              | `uv run uvicorn ansibleinventorycmdb.app:create_app --factory --port 5100` |
+| Docker image            | `scripts/docker-build.sh` (alpine, web app + nmap)                         |
 | Frontend dev server     | `pnpm dev` (Vite with HMR, proxies `/api` to the dev server above)         |
 | Worker dev / deploy     | `pnpm dev:cf` / `pnpm run deploy` (from the repo root)                     |
 | Check the Worker boots  | `pnpm check_worker` (from the repo root)                                   |
@@ -81,6 +82,7 @@ src layout, installed as a package (hatchling). Imports are `ansibleinventorycmd
 | [`src/ansibleinventorycmdb/routes.py`](src/ansibleinventorycmdb/routes.py)     | `APIRouter`: `/api/{key}` out of memory, `/status`, `/health`, the refresh loop      |
 | [`src/ansibleinventorycmdb/api.py`](src/ansibleinventorycmdb/api.py)           | The API renderer both hosts build through. No FastAPI imports                        |
 | [`src/ansibleinventorycmdb/cmdb.py`](src/ansibleinventorycmdb/cmdb.py)         | `AnsibleCMDB`: fetches inventory URLs, parses hosts/groups/vars, per-build URL cache |
+| [`src/ansibleinventorycmdb/network.py`](src/ansibleinventorycmdb/network.py)   | Web app only: OPNsense API + nmap, reconciled by MAC into `network.json`             |
 | [`src/ansibleinventorycmdb/config.py`](src/ansibleinventorycmdb/config.py)     | pydantic `Config`/`Inventory` models and `load_config()`                             |
 | [`src/ansibleinventorycmdb/logger.py`](src/ansibleinventorycmdb/logger.py)     | `LoggingConfig` and `setup_logger`: one console handler, optionally a file one       |
 | [`src/entry.py`](src/entry.py)                                                 | The Cloudflare Worker's entrypoint. Not part of the package, see below               |
@@ -152,6 +154,50 @@ The fonts are the `@fontsource/fira-code`/`@fontsource/noto-sans-display` devDep
 top of `main.ts`, so Vite bundles the `@font-face` rules and the woff2 files into `dist/assets/` with hashed names.
 Adding a weight is adding an import. There used to be checked-in woff2 copies, a script to refresh them and a CI
 check that they existed; all gone, since a missing file is now a build error.
+
+### The network view (web app only)
+
+Optional `network:` config section (`NetworkConfig`). When set, the lifespan starts `refresh_network`, which waits
+for the first API build, then every `interval_seconds` pulls OPNsense (Kea reservations/leases, Unbound host
+overrides, ARP, MVC filter and `d_nat` rules) and runs `nmap -oX -` over `subnet`, concurrently, and
+`reconcile()`s them against the inventories' `ip_var`/`mac_var`, one row per MAC. The result is
+`app.state.network`, served at `/api/network.json` by its own route ahead of the catch-all.
+
+- **Not part of `build_api`**, so the Worker never has it: `api.py` and `entry.py` don't import `network.py`. The
+  frontend links to `/network` only when `network.json` loads, so the Worker's 404 just hides the link.
+- Needs root (or `cap_net_raw`) so nmap reports MACs, the join key. Without them every device is keyed by IP.
+- "Internet" means exposed by config (enabled WAN forwards and WAN pass rules to a LAN IP), not by an outside scan.
+- **Rules per host**: `fetch_alias_matches` asks OPNsense (`alias_util/find_references`, pfctl underneath) which
+  aliases hold each LAN IP, and `match_net` matches every enabled IPv4 filter rule's source/destination against
+  each device: its own IP or an alias holding it is _specific_; any, LAN net, a wider CIDR or a negation is _broad_.
+  A rule is listed for a host if a side is specific or both are broad. `network.json` carries each matched rule
+  once in `rules`, and each device `{rule, side, broad}` indexes into it. A specific WAN pass rule counts as
+  exposure, aliases included. Rules are listed in order, not evaluated. Port fields go through `resolve_ports`:
+  port aliases (`firewall/alias/search_item`, fetched non-fatally) and service names (`ssh`) become the numbers
+  nmap reports; `wan_port` keeps the name as written.
+- **The Firewall tab** (`/firewall`) renders every rule and port forward (disabled ones too, hidden by default) from
+  the same `network.json`, with aliases, categories, interface names and ranges from extra non-fatal OPNsense calls
+  (`fetch_aliases`, `fetch_categories`, `fetch_names`). `check_rules` flags rules an earlier quick rule makes
+  unreachable (compared by name, not by what aliases hold) and empty aliases, and lists unused ones; a WAN forward
+  whose host has no WAN pass rule is flagged as a hint. Its filters live in the URL query, which the device popup's
+  `?involves=` link uses. Outbound NAT and per-rule hit counts need API privileges the key doesn't have.
+- **Global IPv6 addresses** come from OPNsense's NDP table (`fetch_ndp`, the "Diagnostics: NDP Table" privilege,
+  non-fatal), joined by MAC. The IPv6 pass scans a host at its global address when it has one, else at the
+  link-local it answered multicast discovery on.
+- **Second nmap pass**: `--top-ports` misses most forwarded ports and never does UDP, so after the first reconcile
+  `second_pass_args` builds one more nmap run: every exposed port on its scanned host, plus `extra_ports` on every
+  scanned host, TCP and UDP. Its open ports are merged into the scan and the reconcile is run again. On vic,
+  `extra_ports` is built by the playbooks repo's role (its `firewalld_ports` filter reads every firewalld XML).
+- **Seen history**: each scan is reconciled against the previous one (`app.state.network`), carrying each device's
+  `last_seen`/`missing_since` forward by MAC, so "reserved, not seen" only fires after `unseen_after_days`. An ARP
+  entry OPNsense marks `permanent` is one of its own addresses, so it counts as static without a reservation.
+  Interface names are compared lower case: automatic and legacy rules give them as displayed (`WAN`).
+- **Each scan is cached at `<instance path>/network.json`**, the one exception to "nothing on disk": a scan takes
+  minutes, and the page shows when it was taken. On start it's served straight away, and the next scan waits until
+  it is `interval_seconds` old. Unreadable, or an older `SCAN_FORMAT`, means ignored. Bump `SCAN_FORMAT` when
+  `network.json`'s shape changes.
+- A failed scan is logged and the loop carries on, keeping the last good one. Field names are OPNsense's MVC
+  model names; the tests' `OPNSENSE` rows are the shape the reconcile expects.
 
 ### Cloudflare Worker mode
 

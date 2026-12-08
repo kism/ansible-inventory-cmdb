@@ -17,6 +17,35 @@ class LoggingConfig(BaseModel):
 
     level: str = "INFO"
     path: str = ""
+    access_log_level: str = "DEBUG"  # uvicorn's per-request lines, logged at this level instead of its INFO
+
+
+class _AccessLogLevel(logging.Filter):
+    """Re-levels uvicorn's access records, and drops them below the configured logger's level.
+
+    The drop is done here because a record propagating to the root's handlers isn't checked against the root's
+    level again, so a re-levelled DEBUG record would otherwise still be printed at INFO.
+    """
+
+    level = logging.DEBUG
+    target = logging.getLogger()
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        record.levelno, record.levelname = self.level, logging.getLevelName(self.level)
+        return self.target.isEnabledFor(self.level)
+
+
+_access_log_level = _AccessLogLevel()  # One instance, so addFilter on a second setup_logger() is a no-op
+
+
+def _parse_level(name: str) -> str:
+    """The upper-cased level, or INFO with a warning if logging doesn't know it."""
+    # getLevelNamesMapping() is the source of truth for what setLevel accepts, so there's no list to keep in sync.
+    level = name.upper()
+    if level not in logging.getLevelNamesMapping():
+        logger.warning("❗ Invalid logging level: %s, defaulting to INFO", name)
+        return "INFO"
+    return level
 
 
 def setup_logger(logging_conf: LoggingConfig, in_logger: logging.Logger | None = None) -> None:
@@ -38,11 +67,7 @@ def setup_logger(logging_conf: LoggingConfig, in_logger: logging.Logger | None =
         console_handler.setFormatter(formatter)
         in_logger.addHandler(console_handler)
 
-    # getLevelNamesMapping() is the source of truth for what setLevel accepts, so there's no list to keep in sync.
-    level = logging_conf.level.upper()
-    if level not in logging.getLevelNamesMapping():
-        logger.warning("❗ Invalid logging level: %s, defaulting to INFO", logging_conf.level)
-        level = "INFO"
+    level = _parse_level(logging_conf.level)
     in_logger.setLevel(level)
 
     if logging_conf.path and RotatingFileHandler not in existing:
@@ -54,7 +79,10 @@ def setup_logger(logging_conf: LoggingConfig, in_logger: logging.Logger | None =
 
     # Configure modules that are external and have their own loggers
     logging.getLogger("uvicorn").setLevel(logging.INFO)  # Web server, info has useful info.
-    logging.getLogger("uvicorn.access").setLevel(logging.INFO)  # Logs incoming requests.
+    logging.getLogger("uvicorn.access").setLevel(logging.INFO)  # Logs incoming requests, re-levelled below.
+    _access_log_level.level = logging.getLevelNamesMapping()[_parse_level(logging_conf.access_log_level)]
+    _access_log_level.target = in_logger
+    logging.getLogger("uvicorn.access").addFilter(_access_log_level)
     logging.getLogger("httpx").setLevel(logging.WARNING)  # One INFO line per request
 
     logger.info("Logger configuration set, level %s", level)
