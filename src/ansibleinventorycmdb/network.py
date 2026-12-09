@@ -757,7 +757,8 @@ def reconcile(  # noqa: C901, PLR0912, PLR0913, PLR0915, PLR0917 One pass over e
                 d["issues"].append(f"inventory says {host['ip']}, reserved {reservation['ip']}")
         if seen and not d["inventory"]:
             d["issues"].append("not in inventory")
-        missing_days = 0 if seen else (now - datetime.fromisoformat(str(d["missing_since"]))).total_seconds() / 86400
+        missing_since = None if seen else datetime.fromisoformat(str(d["missing_since"])).astimezone(UTC)
+        missing_days = 0 if missing_since is None else (now - missing_since).total_seconds() / 86400
         if reservation and not seen and missing_days >= config.unseen_after_days:
             since = f"last seen {d['last_seen'][:10]}" if d["last_seen"] else f"not seen in {missing_days:.0f} days"
             d["issues"].append(f"reserved, {since}")
@@ -1095,7 +1096,7 @@ def load_cache(path: Path) -> tuple[bytes, float] | None:
     try:
         body = path.read_bytes()
         parsed = json.loads(body)
-        scanned_at = datetime.fromisoformat(parsed["scanned_at"])
+        scanned_at = datetime.fromisoformat(parsed["scanned_at"]).astimezone(UTC)
     except FileNotFoundError:
         return None
     except (OSError, ValueError, KeyError, TypeError):
