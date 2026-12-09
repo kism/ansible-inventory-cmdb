@@ -15,6 +15,7 @@ export interface Exposure {
   descr: string
   wan_port: string // On the WAN side, the same as port unless a forward maps it
   source: string // Who may come in: 'any', an alias, a CIDR
+  address?: string // On the firewall only: the address the WAN rule names ('wanip', '(self)'), when not the scanned LAN one
   ip: string // 'v4', 'v4/v6', or '' when OPNsense doesn't say (automatic rules)
 }
 
@@ -38,6 +39,21 @@ export interface Rule {
   enabled: boolean // Disabled ones are listed too, and match no device
   log: boolean
   issues: string[] // What check_rules found: never reached, naming an empty alias
+}
+
+/** The rules that pass a forward's traffic: pf filters after the redirect, so the ones on its interface naming its
+ * target as destination, on its host-side port and protocol. Disabled ones too: they'd be it if enabled. */
+export function forwardRules(f: Forward, rules: Rule[]): Rule[] {
+  const set = (value: string): string[] => value.toLowerCase().split(/[,/]/)
+  const overlaps = (a: string[], b: string[]): boolean => a.some((x) => b.includes(x))
+  return rules.filter(
+    (r) =>
+      r.action === 'pass' &&
+      overlaps(set(r.interface), set(f.interface)) &&
+      r.destination.split(',').includes(f.target) &&
+      (!r.destination_ports.length || !f.local_ports.length || overlaps(r.destination_ports, f.local_ports)) &&
+      (r.proto === 'any' || f.proto === 'any' || overlaps(set(r.proto), set(f.proto))),
+  )
 }
 
 /** One port forward (d_nat rule), in OPNsense's order. */
@@ -85,6 +101,7 @@ export interface RuleMatch {
   rule: number // index into Network.rules
   side: 'source' | 'destination'
   broad: boolean
+  address?: string // On the firewall only: which of its addresses ('wanip', 'lanip', '(self)') the rule names
 }
 
 export interface Device {
@@ -177,18 +194,23 @@ export function severity(d: Device): string {
 }
 
 /** The exposure that reaches an open port, if any. A forward's protocol can be 'any' or 'tcp/udp'. Exposures are
- * to the host's IPv4 address, so a port open over IPv6 alone isn't what they reach. */
+ * to the host's IPv4 address, so a port open over IPv6 alone isn't what they reach, and one on another of the
+ * firewall's addresses (its WAN one) isn't what nmap scanned. */
 export function exposureOf(port: Port, exposed: Exposure[]): Exposure | undefined {
   if (!port.families.includes('v4')) return undefined
   return exposed.find(
-    (e) => e.port === String(port.port) && (e.proto === port.proto || e.proto === 'any' || e.proto === 'tcp/udp'),
+    (e) =>
+      !e.address &&
+      e.port === String(port.port) &&
+      (e.proto === port.proto || e.proto === 'any' || e.proto === 'tcp/udp'),
   )
 }
 
-/** Exposures that match no open port: forwarded to something closed, a range, or 'any'. */
+/** Exposures that match no open port: forwarded to something closed, a range, or 'any'. Not the firewall's
+ * exposures on an address nmap didn't scan: those aren't closed, just unchecked. */
 export function unmatchedExposures(d: Device): Exposure[] {
   const ports = d.scan?.ports ?? []
-  return d.exposed.filter((e) => !ports.some((p) => exposureOf(p, [e])))
+  return d.exposed.filter((e) => !e.address && !ports.some((p) => exposureOf(p, [e])))
 }
 
 /** How long ago an ISO timestamp was, roughly: '5 minutes ago'. */
@@ -315,14 +337,14 @@ export function fieldNames(field: string): string[] {
     .map((name) => (negated ? `!${name}` : name))
 }
 
-export type MatchedRule = Rule & { side: RuleMatch['side'] }
+export type MatchedRule = Rule & Pick<RuleMatch, 'side' | 'address'>
 
 /** A device's rules, split into the ones about it in particular and the broad ones, each in evaluation order. */
 export function rulesFor(d: Device, rules: Rule[]): { specific: MatchedRule[]; broad: MatchedRule[] } {
   const matched = (broad: boolean): MatchedRule[] =>
     d.rules
       .filter((m) => m.broad === broad)
-      .map((m) => ({ ...rules[m.rule], side: m.side }))
+      .map((m) => ({ ...rules[m.rule], side: m.side, address: m.address }))
       .sort((a, b) => a.order - b.order)
   return { specific: matched(false), broad: matched(true) }
 }

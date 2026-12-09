@@ -28,6 +28,7 @@ import {
   FILTERS,
   type Forward,
   filterTag,
+  forwardRules,
   interfaceLabel,
   isSevere,
   type MatchedRule,
@@ -264,15 +265,36 @@ function deviceRow(d: Device, i: number): SafeHtml {
         ? html`<span class="chip warn">dynamic</span>`
         : html`<span class="dim">-</span>`
   const passes = (shown as Network).passes
-  const ports = [
-    ...(d.scan?.ports ?? []).map((p) => portChip(p, d.exposed)),
+  // Before the second pass, a forwarded port off nmap's top ports hasn't been checked, not found closed
+  const unmatched = (passes.v4 === 'done' ? unmatchedExposures(d) : []).map((e) => ({
+    forward: e.via === 'forward',
+    chip: html`<span class="chip bad closed" title="internet via ${e.via} ${e.descr}${e.ip ? ` (${e.ip})` : ''}, not open">${e.port}/${e.proto}</span>`,
+  }))
+  const scanned = (d.scan?.ports ?? []).map((p) => ({
+    forward: d.exposed.some((e) => e.via === 'forward' && exposureOf(p, [e])),
+    chip: portChip(p, d.exposed),
+  }))
+  const kind = (forward: boolean): SafeHtml[] =>
+    [...scanned, ...unmatched].filter((c) => c.forward === forward).map((c) => c.chip)
+  const local = [
+    ...kind(false),
     ...placeholders(d, passes).map((label) => html`<span class="chip dim">${label}</span>`),
-    // Before the second pass, a forwarded port off nmap's top ports hasn't been checked, not found closed
-    ...(passes.v4 === 'done' ? unmatchedExposures(d) : []).map(
-      (e) =>
-        html`<span class="chip bad closed" title="internet via ${e.via} ${e.descr}${e.ip ? ` (${e.ip})` : ''}, not open">${e.port}/${e.proto}</span>`,
-    ),
   ]
+  // The firewall's own, on its WAN address: nmap only scanned this LAN one, so open or not is unknown
+  const wan = d.exposed
+    .filter((e) => e.address)
+    .map(
+      (e) =>
+        html`<span class="chip bad closed" title="internet via ${e.via} ${e.descr}, not scanned">${named(e.address ?? '', shown as Network)} ${e.port}/${e.proto}</span>`,
+    )
+  // Reached from the internet through a forward: on the firewall, every forward it takes in; on a host, its ports
+  const nat = d.static_ip ? forwardChips(shown as Network) : kind(true)
+  const lines = [local, wan, nat].filter((chips) => chips.length)
+  const ports = lines.length
+    ? html`${lines.map((chips) => html`<div class="port-line">${chips}</div>`)}`
+    : d.scan
+      ? html`<span class="dim">none open</span>`
+      : html`<span class="dim">not scanned</span>`
   const issues = d.issues.map((issue) => html`<span class="chip ${isSevere(issue) ? 'bad' : 'warn'}">${issue}</span>`)
   const specific = d.rules.filter((m) => !m.broad).length
 
@@ -282,7 +304,7 @@ function deviceRow(d: Device, i: number): SafeHtml {
                 <td>${names}${tags}${dns}${away}</td>
                 <td>${d.mac ?? '-'}${d.vendor ? html`<br /><small class="dim">${d.vendor}</small>` : ''}</td>
                 <td>${lease}</td>
-                <td>${ports.length ? ports : d.scan ? html`<span class="dim">none open</span>` : html`<span class="dim">not scanned</span>`}</td>
+                <td>${ports}</td>
                 <td><button type="button" class="rules-button" data-device="${i}"
                     title="Firewall and NAT rules for this host">${specific} ▸</button></td>
                 <td>${issues}</td>
@@ -345,7 +367,7 @@ function lan(net: Network): Page {
         ${issues.length ? html`<div class="callout"><b>Not tied to a device</b><ul>${issues}</ul></div>` : ''}
         <div class="toolbar">
             <span class="filters">${filters}</span>
-            <input id="search" type="search" placeholder="Filter by name, IP, MAC, port…" aria-label="Filter devices" />
+            <input id="search" type="search" placeholder="Highlight by name, IP, MAC, port…" aria-label="Highlight devices" />
         </div>
         <table id="Hosts" class="network filterable">
             <tr><th>IP Address</th><th>Device</th><th>MAC</th><th>Lease</th><th>Open Ports</th><th>Rules</th><th>Issues</th></tr>
@@ -366,6 +388,7 @@ function scanTimes(net: Network, countdown: boolean): SafeHtml {
 
 /** Every rule and port forward, OPNsense's way: in order, filterable by source, aliases explained on hover. */
 function firewall(net: Network): Page {
+  shown = net
   const rows = [...net.forwards, ...net.rules]
   const tagged = rows.map((r) => ruleTags(r, net))
   // Ticking several options in one dropdown shows rows with any of them; several dropdowns, rows matching each
@@ -391,9 +414,8 @@ function firewall(net: Network): Page {
   const involves = new URLSearchParams(location.search).getAll('involves')
   const involving = involves.length
     ? html`<p class="callout" id="involves" data-tags="${involves.flatMap((n) => [filterTag('source', n), filterTag('destination', n)]).join(' ')}">
-        Only rules and forwards naming ${involves.join(', ')}. <a href="/firewall">Show all</a></p>`
+        Highlighting rules and forwards naming ${involves.join(', ')}. <a href="/firewall">Show all</a></p>`
     : ''
-  const flagged = rows.filter((r) => r.issues.length).length
   const unused = net.unused_aliases.length
     ? html`<details><summary>${net.unused_aliases.length} aliases no rule or forward uses</summary>
         <p>${named(net.unused_aliases.join(','), net)}</p></details>`
@@ -406,8 +428,7 @@ function firewall(net: Network): Page {
             ${RULE_FILTERS.map(([kind, label]) => dropdown(kind, label))}
             <label class="switch automatic-key"><input id="show-automatic" type="checkbox" checked /> Automatic</label>
             <label class="switch"><input id="show-disabled" type="checkbox" /> Disabled</label>
-            ${flagged ? html`<label class="switch flagged"><input id="only-issues" type="checkbox" /> Issues <b>${flagged}</b></label>` : ''}
-            <input id="search" type="search" placeholder="Filter by alias, port, description…" aria-label="Filter rules" />
+            <input id="search" type="search" placeholder="Highlight by alias, port, description…" aria-label="Highlight rules" />
         </div>
         <h4>Port forwards</h4>
         ${net.forwards.length ? forwardsTable(net.forwards, net) : html`<p class="dim">None.</p>`}
@@ -476,7 +497,8 @@ function forwardsTable(forwards: Forward[], labels: Labels): SafeHtml {
   return html`<table class="rules filterable">
         <tr><th>#</th><th>Interface</th><th>Proto</th><th>IP</th><th>Source</th><th>Destination</th><th>Port</th><th>Redirect to</th><th>Description</th></tr>
         ${forwards.map(
-          (f) => html`<tr class="${rowClass(f)}" data-tags="${ruleTags(f, labels).join(' ')}">
+          (f) => html`<tr class="${rowClass(f)}" data-tags="${ruleTags(f, labels).join(' ')}" data-forward="${f.order}"
+              title="Click for the rules that pass it">
             <td class="dim">${f.order}</td>
             <td>${iface(f.interface, names)}</td>
             <td>${f.proto}</td>
@@ -491,7 +513,7 @@ function forwardsTable(forwards: Forward[], labels: Labels): SafeHtml {
     </table>`
 }
 
-// The network last rendered, for the rules dialog to read its devices out of.
+// The network last rendered, for the rules dialog to read its devices out of and a forward's click its rules.
 let shown: Network | undefined
 
 function actionChip(action: string): SafeHtml {
@@ -499,18 +521,30 @@ function actionChip(action: string): SafeHtml {
   return html`<span class="chip ${kind}">${action}</span>`
 }
 
+/** The enabled port forwards, as the ports the firewall takes in: 'ssh/tcp → host_ent_v4'. */
+function forwardChips(net: Network): SafeHtml[] {
+  return net.forwards
+    .filter((f) => f.enabled)
+    .map(
+      (f) =>
+        html`<span class="chip bad" title="${f.descr}${f.local_port && f.local_port !== f.wan_port ? ` (to port ${f.local_port})` : ''}">${named(f.wan_port, net)}/${f.proto} → ${named(f.target, net)}</span>`,
+    )
+}
+
 /** One way in from the internet: who, the WAN port, NAT if it's a forward, and the port on the host. */
-function flow(e: Exposure, d: Device): SafeHtml {
+function flow(e: Exposure, d: Device, labels: Labels): SafeHtml {
   const port = portFor(e, d)
-  const hostPort = port
-    ? html`<span class="chip bad" title="${port.service}">:${e.port} ${port.state}${port.service ? html` <i>${port.service.split(' ')[0]}</i>` : ''}</span>`
-    : html`<span class="chip bad closed">:${e.port} not open</span>`
+  const hostPort = e.address
+    ? html`<span class="chip dim" title="nmap scanned ${d.ip}, not this address">:${e.port} not scanned</span>`
+    : port
+      ? html`<span class="chip bad" title="${port.service}">:${e.port} ${port.state}${port.service ? html` <i>${port.service.split(' ')[0]}</i>` : ''}</span>`
+      : html`<span class="chip bad closed">:${e.port} not open</span>`
   const arrow = html`<span class="arrow" aria-hidden="true">→</span>`
   return html`<div class="flow">
         <span class="node">Internet${e.source === 'any' ? '' : html` <i>${e.source}</i>`}</span>${arrow}
         <span class="node">WAN :${e.wan_port}/${e.proto}${e.ip ? html` <i>${e.ip}</i>` : ''}</span>${arrow}
         ${e.via === 'forward' ? html`<span class="node nat">NAT</span>${arrow}` : ''}
-        <span class="node">${d.ip}</span>${hostPort}
+        <span class="node">${e.address ? named(e.address, labels) : d.ip}</span>${hostPort}
         ${e.descr ? html`<span class="dim">${e.descr}</span>` : ''}
     </div>`
 }
@@ -526,9 +560,9 @@ function rulesTable(rules: (Rule | MatchedRule)[], labels: Labels): SafeHtml {
         ${rules.map(
           (
             r,
-          ) => html`<tr class="${rowClass(r)}" title="${r.automatic ? 'Generated by OPNsense' : ''}" data-tags="${ruleTags(r, labels).join(' ')}">
+          ) => html`<tr class="${rowClass(r)}" title="${r.automatic ? 'Generated by OPNsense' : ''}" data-tags="${ruleTags(r, labels).join(' ')}" data-rule="${r.order}">
             <td class="dim">${r.order}</td>
-            <td>${actionChip(r.action)}${r.quick ? '' : html` <small class="dim" title="Not quick: a later match wins">last</small>`}${r.log ? html` <small class="dim" title="Matches are logged">log</small>` : ''}</td>
+            <td>${actionChip(r.action)}${r.quick && !r.log ? '' : html`<br />`}${r.quick ? '' : html`<small class="dim" title="Not quick: a later match wins">last</small> `}${r.log ? html`<small class="dim" title="Matches are logged">log</small>` : ''}</td>
             <td>${iface(r.interface, names)} <span class="dim">${r.direction}</span></td>
             <td>${r.proto}</td>
             <td>${r.ip || html`<span class="dim" title="Automatic rule, OPNsense doesn't say">-</span>`}</td>
@@ -541,7 +575,16 @@ function rulesTable(rules: (Rule | MatchedRule)[], labels: Labels): SafeHtml {
     </table>`
 }
 
-/** The rules dialog's contents for one device. */
+/** The firewall's rules, a table per address they name (wanip, lanip, (self)); any other device's, one table. */
+function byAddress(rules: MatchedRule[], d: Device, net: Network): SafeHtml {
+  const groups = new Map<string, MatchedRule[]>()
+  for (const r of rules) groups.set(r.address ?? '', [...(groups.get(r.address ?? '') ?? []), r])
+  if (groups.size === 1 && groups.has('')) return rulesTable(rules, net)
+  return html`${[...groups].map(
+    ([address, group]) => html`<p>On ${address ? named(address, net) : d.ip}</p>${rulesTable(group, net)}`,
+  )}`
+}
+
 /** A link to the Firewall tab showing only the rules and forwards naming this device: its address or its aliases. */
 function firewallLink(d: Device): SafeHtml {
   const names = [...d.aliases, ...(d.ip ? [d.ip] : [])]
@@ -550,6 +593,7 @@ function firewallLink(d: Device): SafeHtml {
   return html`<p><a href="/firewall?${query.toString()}">Rules naming it in the Firewall tab</a></p>`
 }
 
+/** The rules dialog's contents for one device. */
 function rulesDialog(d: Device, net: Network): SafeHtml {
   const name = d.inventory[0]?.host || d.reservation?.hostname || d.lease?.hostname || d.mac || 'unknown'
   const { specific, broad } = rulesFor(d, net.rules)
@@ -557,9 +601,9 @@ function rulesDialog(d: Device, net: Network): SafeHtml {
     <h4>${name} <span class="dim">${d.ip ?? ''}</span></h4>
     ${firewallLink(d)}
     <p><b>From the internet</b></p>
-    ${d.exposed.length ? d.exposed.map((e) => flow(e, d)) : html`<p class="dim">No forward or WAN rule points here.</p>`}
+    ${d.exposed.length ? d.exposed.map((e) => flow(e, d, net)) : html`<p class="dim">No forward or WAN rule points here.</p>`}
     <p><b>Rules about this host</b> <span class="dim">in evaluation order; the side naming it is highlighted</span></p>
-    ${specific.length ? rulesTable(specific, net) : html`<p class="dim">None name it, by address or alias.</p>`}
+    ${specific.length ? byAddress(specific, d, net) : html`<p class="dim">None name it, by address or alias.</p>`}
     ${broad.length ? html`<details><summary>${broad.length} broad rule${broad.length === 1 ? '' : 's'} (any, LAN net, wider networks)</summary>${rulesTable(broad, net)}</details>` : ''}
     ${net.aliases_resolved === false ? html`<p class="callout">Alias lookup failed on this scan, so rules naming an alias aren't matched. See the log.</p>` : ''}
     <p class="dim"><small>Listed in order, not evaluated: pf's first quick match (or last non-quick one) decides.</small></p>`
@@ -585,7 +629,8 @@ document.addEventListener('click', (event) => {
   }
 })
 
-/** Show the page's filterable rows that carry the pressed filter's tag and contain the search text. */
+/** Highlight the page's filterable rows that carry the pressed filter's tag and contain the search text. Every row
+ * stays listed, except on the firewall page, where its Automatic and Disabled toggles hide those. */
 function applyFilter(): void {
   // Each requirement is a set of tags of which a row needs one: the pressed button of each .filters group, and the
   // ticked options of each dropdown that has any ticked.
@@ -605,19 +650,17 @@ function applyFilter(): void {
   const involves = document.getElementById('involves')?.dataset.tags
   if (involves) required.push(involves.split(' '))
   const text = (document.getElementById('search') as HTMLInputElement | null)?.value.trim().toLowerCase() ?? ''
+  // Nothing picked: nothing highlighted, rather than everything
+  const criteria = Boolean(text) || required.some((any) => !any.includes('all'))
   const showAutomatic = toggle('show-automatic', true)
   const showDisabled = toggle('show-disabled', false)
-  const onlyIssues = toggle('only-issues', false)
   for (const table of document.querySelectorAll<HTMLTableElement>('#app table.filterable')) {
     for (const row of [...table.rows].slice(1)) {
       const tags = row.dataset.tags?.split(' ') ?? []
       const matches = required.every((any) => any.some((tag) => tags.includes(tag)))
       const kind = row.classList
-      const unwanted =
-        (!showAutomatic && kind.contains('automatic')) ||
-        (!showDisabled && kind.contains('disabled')) ||
-        (onlyIssues && !kind.contains('flagged'))
-      row.hidden = !matches || unwanted || !(row.textContent ?? '').toLowerCase().includes(text)
+      row.hidden = (!showAutomatic && kind.contains('automatic')) || (!showDisabled && kind.contains('disabled'))
+      kind.toggle('match', criteria && matches && (row.textContent ?? '').toLowerCase().includes(text))
     }
   }
   if (location.pathname === '/firewall') saveFilters()
@@ -629,11 +672,10 @@ function toggle(id: string, fallback: boolean): boolean {
 }
 
 // The firewall page's filters live in its URL, so a filtered view survives a reload and can be linked to:
-// ?proto=udp&source=lan&automatic=0&disabled=1&issues=1&q=text, plus involves= from the device popup.
+// ?proto=udp&source=lan&automatic=0&disabled=1&q=text, plus involves= from the device popup.
 const TOGGLES: [id: string, param: string, fallback: boolean][] = [
   ['show-automatic', 'automatic', true],
   ['show-disabled', 'disabled', false],
-  ['only-issues', 'issues', false],
 ]
 
 function saveFilters(): void {
@@ -686,6 +728,20 @@ document.addEventListener('click', (event) => {
   }
   button.setAttribute('aria-pressed', 'true')
   applyFilter()
+})
+// Firewall page: a click on a port forward links it to the rules that pass it; the same click again unlinks
+document.addEventListener('click', (event) => {
+  const row = (event.target as Element).closest<HTMLElement>('#app tr[data-forward]')
+  if (!row || !shown || (event.target as Element).closest('a')) return
+  const was = row.classList.contains('linked')
+  for (const linked of document.querySelectorAll('#app tr.linked')) linked.classList.remove('linked')
+  if (was) return
+  const forward = shown.forwards.find((f) => String(f.order) === row.dataset.forward)
+  if (!forward) return
+  row.classList.add('linked')
+  for (const rule of forwardRules(forward, shown.rules)) {
+    document.querySelector(`#app tr[data-rule="${rule.order}"]`)?.classList.add('linked')
+  }
 })
 document.addEventListener('input', (event) => {
   if ((event.target as Element).closest('#app .toolbar')) applyFilter()

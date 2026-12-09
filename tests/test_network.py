@@ -514,7 +514,13 @@ def test_reconcile_wan_to_firewall_and_alias_forwards():
     body = reconcile(opnsense, parse_nmap(NMAP_XML), [], CONFIG, tables)
     devices = {d["ip"]: d for d in body["devices"]}
 
-    assert [(e["port"], e["proto"], e["via"]) for e in devices["10.0.0.1"]["exposed"]] == [("41641", "udp", "WAN rule")]
+    assert [(e["port"], e["proto"], e["via"], e["address"]) for e in devices["10.0.0.1"]["exposed"]] == [
+        ("41641", "udp", "WAN rule", "wanip")
+    ]
+    fw_rules = [(body["rules"][m["rule"]]["descr"], m.get("address")) for m in devices["10.0.0.1"]["rules"]]
+    assert "isn't open" not in str(devices["10.0.0.1"]["issues"])  # nmap scanned 10.0.0.1, not the WAN address
+    assert ("Allow Tailscale", "wanip") in fw_rules  # On its WAN address, not the LAN one it's keyed by
+    assert not any(m.get("address") for m in devices["10.0.0.10"]["rules"])  # Only the firewall has more than one
     assert [(e["port"], e["via"], e["wan_port"]) for e in devices["10.0.0.10"]["exposed"]] == [
         ("22", "forward", "2222")
     ]

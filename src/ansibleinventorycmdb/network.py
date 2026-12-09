@@ -60,7 +60,7 @@ KEA_LEASE_ACTIVE = 0
 # 7: ip family as v4/v6, the ports' spelling, 8: every rule in rules, forwards, aliases, 9: categories, 10: names,
 # 11: each device's aliases, 12: automatic, 13: names.ranges, 14: disabled rules, log, issues, unused_aliases,
 # 15: each device's ipv6 addresses, from OPNsense's NDP table).
-SCAN_FORMAT = 15
+SCAN_FORMAT = 16
 # A rule's or forward's ipprotocol. Automatic and legacy rules leave it empty: the API doesn't say, so neither do we.
 IP_FAMILIES = {"inet": "v4", "inet46": "v4/v6", "inet6": "v6"}
 
@@ -636,7 +636,8 @@ def reconcile(  # noqa: C901, PLR0912, PLR0913, PLR0915, PLR0917 One pass over e
     opnsense_logger.info("%s port forwards, %s enabled on %s", len(opnsense["forwards"]), on_wan_forwards, wan)
 
     rules: list[dict] = []
-    firewall_names = {"(self)", f"{wan}ip", f"{config.lan_interface}ip"}  # "This firewall", "WAN address" in the UI
+    lan_ip = f"{config.lan_interface}ip"
+    firewall_names = {"(self)", f"{wan}ip", lan_ip}  # "This firewall", "WAN address" in the UI
     addresses = {key: ip_of(d) for key, d in devices.items()}
     for key, d in devices.items():  # The aliases pf says hold it, so the page can show their categories
         d["aliases"] = tables.get(addresses[key] or "", [])
@@ -696,7 +697,12 @@ def reconcile(  # noqa: C901, PLR0912, PLR0913, PLR0915, PLR0917 One pass over e
             # The specific side if there is one, else the source: "LAN net → any" is about traffic from the host.
             side = "destination" if dst == "specific" or (dst and not src) else "source"
             matched = dst if side == "destination" else src
-            d["rules"].append({"rule": len(rules) - 1, "side": side, "broad": matched != "specific"})
+            match = {"rule": len(rules) - 1, "side": side, "broad": matched != "specific"}
+            # The firewall is one device with all of its addresses: say which one ('wanip', 'lanip', '(self)')
+            field = row.get("destination_net" if side == "destination" else "source_net")
+            if hits := [n.strip() for n in str(field or "").split(",") if n.strip() in own]:
+                match["address"] = ",".join(hits)
+            d["rules"].append(match)
             inbound = row.get("direction", "in") in ("in", "any", "")
             ported = "icmp" not in str(row.get("protocol") or "").lower()  # Ping: allowed, but no port to find open
             if on_wan and rules[-1]["action"] == "pass" and inbound and dst == "specific" and ported:
@@ -715,6 +721,8 @@ def reconcile(  # noqa: C901, PLR0912, PLR0913, PLR0915, PLR0917 One pass over e
                             "wan_port": wan_port,
                             "source": str(row.get("source_net") or "any"),
                             "ip": IP_FAMILIES.get(str(row.get("ipprotocol") or ""), ""),
+                            # Not the LAN address: that's the one nmap scanned, the same as any other device's
+                            **({"address": a} if (a := match.get("address", lan_ip)) != lan_ip else {}),
                         },
                     )
 
@@ -760,6 +768,8 @@ def reconcile(  # noqa: C901, PLR0912, PLR0913, PLR0915, PLR0917 One pass over e
         if scanned and v4_done:  # Before the second pass, a forwarded port off the top ports just isn't checked yet
             open_ports = {(str(p["port"]), p["proto"]) for p in scanned["ports"] if "v4" in p["families"]}
             for e in d["exposed"]:
+                if "address" in e:
+                    continue  # On the firewall's WAN address (or all of them): nmap only scanned the LAN one
                 protos = ("tcp", "udp") if e["proto"] in ("any", "tcp/udp") else (e["proto"],)
                 if e["port"].isdigit() and not any((e["port"], proto) in open_ports for proto in protos):
                     d["issues"].append(f"exposed {e['port']}/{e['proto']} isn't open")

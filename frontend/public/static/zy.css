@@ -157,6 +157,7 @@ small {
   --warn: #e0a030;
   --bad: #ff5c5c;
   --dim: #888;
+  --highlight: #ffd700; /* Rows the filters pick out: yellow, apart from --warn's amber */
 }
 
 .dim {
@@ -210,6 +211,10 @@ small {
 /* A port's IP families: grey when open over both, yellow when only over one */
 .chip .family {
   color: var(--warn);
+}
+
+.port-line + .port-line {
+  margin-top: 4px;
 }
 
 .chip .family.both {
@@ -448,7 +453,7 @@ table.rules td.hit {
 
 /* One of several names in a rule field, boxed with its category chips. */
 .chip.value {
-  font-size: inherit;
+  font-size: var(--mono-size); /* The tables' size, also where it's out of one (the unused aliases list) */
   padding: 0 4px;
 }
 
@@ -548,7 +553,18 @@ abbr[title] {
   cursor: help;
 }
 
-/* The Issues toggle's count. After .dropdown label b, which it would otherwise lose to. */
-.switch.flagged b {
-  color: var(--warn);
+/* A row the filters and search pick out. Every row stays listed; the id outranks the automatic shading. */
+#app tr[data-forward] {
+  cursor: pointer;
+}
+
+#app table.filterable tr.match,
+#app table.rules tr.linked {
+  outline: 1px solid var(--highlight);
+  outline-offset: -1px;
+}
+
+#app table.filterable tr.match td,
+#app table.rules tr.linked td {
+  background: rgb(255 215 0 / 14%);
 }

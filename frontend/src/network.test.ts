@@ -6,7 +6,9 @@ import {
   deviceTags,
   explain,
   exposureOf,
+  type Forward,
   fieldNames,
+  forwardRules,
   interfaceLabel,
   placeholders,
   portFor,
@@ -59,6 +61,34 @@ describe('severity', () => {
   })
 })
 
+describe('forwardRules', () => {
+  const forward = { interface: 'wan', proto: 'tcp', target: 'host_ent_v4', local_ports: ['22'] } as Forward
+  const rule = (order: number, fields: Partial<Rule>): Rule =>
+    ({
+      order,
+      action: 'pass',
+      interface: 'wan',
+      proto: 'tcp',
+      destination: 'any',
+      destination_ports: [],
+      ...fields,
+    }) as Rule
+
+  it('finds the pass rules on its interface naming its target, on its host-side port and protocol', () => {
+    const rules = [
+      rule(1, { destination: 'host_ent_v4,host_ent_v6', destination_ports: ['22'] }), // Its rule
+      rule(2, { interface: 'WAN', destination: 'host_ent_v4' }), // Automatic: interface as displayed, any port
+      rule(3, { destination: 'host_ent_v4', destination_ports: ['80'] }), // Another port
+      rule(4, { destination: 'host_ent_v4', proto: 'udp' }), // Another protocol
+      rule(5, { destination: 'host_web' }), // Another host
+      rule(6, { destination: 'any' }), // Broad: not about this forward
+      rule(7, { destination: 'host_ent_v4', action: 'block' }),
+      rule(8, { destination: 'host_ent_v4', interface: 'lan' }),
+    ]
+    expect(forwardRules(forward, rules).map((r) => r.order)).toEqual([1, 2])
+  })
+})
+
 describe('exposures', () => {
   const ssh = { port: 22, proto: 'tcp', service: 'ssh', state: 'open', families: ['v4'] }
   const exposed = [
@@ -76,6 +106,13 @@ describe('exposures', () => {
   it('leaves a port open over IPv6 alone unexposed: exposures are to the IPv4 address', () => {
     expect(exposureOf({ ...ssh, families: ['v6'] }, exposed)).toBeUndefined()
     expect(exposureOf({ ...ssh, families: ['v4', 'v6'] }, exposed)).toBe(exposed[0])
+  })
+
+  it("keeps the firewall's exposures on its WAN address apart from its scanned LAN one", () => {
+    const wan = { ...exposed[0], address: 'wanip' }
+    const d = device({ scan: { ip: '10.0.0.1', ports: [ssh], ipv6: null }, exposed: [wan] })
+    expect(exposureOf(ssh, [wan])).toBeUndefined()
+    expect(unmatchedExposures(d)).toEqual([])
   })
 
   it('lists the exposures with no open port behind them', () => {
