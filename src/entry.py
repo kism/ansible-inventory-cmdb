@@ -25,7 +25,7 @@ from workers import Response, WorkerEntrypoint, fetch
 from ansibleinventorycmdb.api import api_status, build_api
 from ansibleinventorycmdb.cmdb import github_zip_fetcher
 from ansibleinventorycmdb.config import Config
-from ansibleinventorycmdb.constants import COMMIT_SHA_ENV_VAR
+from ansibleinventorycmdb.constants import COMMIT_SHA_ENV_VAR, VERSION_ENV_VAR
 from ansibleinventorycmdb.logger import setup_logger
 
 # Read the bundled config.yml rather than config.load_config(): a Worker has no instance path, and no writable
@@ -123,6 +123,7 @@ class Default(WorkerEntrypoint):
         # share. Set here rather than at import: a wrangler var only exists on `env`, which the runtime hands to
         # a handler. Both handlers funnel through here, so it is always set before build_api() reads it.
         os.environ[COMMIT_SHA_ENV_VAR] = getattr(self.env, "COMMIT_SHA", "") or ""
+        os.environ[VERSION_ENV_VAR] = getattr(self.env, "VERSION", "") or ""  # No dist-info in the bundle
 
         # One zip per repo, not one request per file: the free plan allows 50 external subrequests per invocation
         # and a build needs ~75. The R2 calls below come out of a separate, larger budget.

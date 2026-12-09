@@ -383,6 +383,10 @@ installed wheel and the Worker bundle — are just the package's files, with no 
 passes the sha as a wrangler `--var`, and `entry.py` copies that var into `os.environ` in `_build_and_upload`; a
 wrangler var only exists on `env`, which the runtime hands to a handler, so it can't be picked up at import time.
 
+`PROGRAM_VERSION` is `importlib.metadata.version()`, so `pyproject.toml` is the only place to bump it. The Worker
+bundle has no dist-info, so there it comes the same way as the sha: `--var VERSION:$(uv version --short)` into
+`AIC_VERSION`, which `version_string()` prefers. `pnpm dev:cf` passes neither, so its footer says unknown.
+
 ## Testing
 
 ```bash

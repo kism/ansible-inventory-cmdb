@@ -8,6 +8,7 @@ from ansibleinventorycmdb.constants import (
     PROGRAM_NAME,
     PROGRAM_REPO_URL,
     PROGRAM_VERSION,
+    VERSION_ENV_VAR,
     version_string,
 )
 
@@ -45,7 +46,15 @@ def test_repo_url() -> None:
 def test_version_string_commit_sha(monkeypatch) -> None:
     """Verify the build-time commit sha is appended, truncated, and omitted when unset."""
     monkeypatch.delenv(COMMIT_SHA_ENV_VAR, raising=False)
+    monkeypatch.delenv(VERSION_ENV_VAR, raising=False)
     assert version_string() == f"{PROGRAM_NAME} v{PROGRAM_VERSION}"
 
     monkeypatch.setenv(COMMIT_SHA_ENV_VAR, "62a8df1e0c4b9a7d5f3")
     assert version_string() == f"{PROGRAM_NAME} v{PROGRAM_VERSION}/62a8df1"
+
+
+def test_version_string_env_version(monkeypatch) -> None:
+    """Verify the Worker's wrangler-supplied version wins over the (missing) package metadata."""
+    monkeypatch.delenv(COMMIT_SHA_ENV_VAR, raising=False)
+    monkeypatch.setenv(VERSION_ENV_VAR, "9.9.9")
+    assert version_string() == f"{PROGRAM_NAME} v9.9.9"

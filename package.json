@@ -13,7 +13,7 @@
     "check_worker": "scripts/check-worker.sh",
     "dev": "vite frontend",
     "dev:cf": "uv run pywrangler dev",
-    "deploy": "uv run pywrangler deploy --var COMMIT_SHA:$(git rev-parse --short HEAD)",
+    "deploy": "uv run pywrangler deploy --var COMMIT_SHA:$(git rev-parse --short HEAD) --var VERSION:$(uv version --short)",
     "check": "pnpm format && pnpm typecheck && pnpm test -q --tb=short && pnpm build && pnpm check_worker",
     "provision": "scripts/provision.sh"
   },
