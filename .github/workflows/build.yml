@@ -5,7 +5,7 @@ on:
   push:
     branches:
       - main
-      - test
+      - "**rc[0-9]**"
     tags:
       - "v*" # Also builds and pushes the Docker image as :<version> and :<major>.<minor>
     paths-ignore: &paths-ignore

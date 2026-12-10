@@ -5,7 +5,7 @@ on:
   push:
     branches:
       - main
-      - test
+      - "**rc[0-9]**"
     paths-ignore: &paths-ignore
       - "**/README*"
       - ".github/workflows/check_types.yml"
